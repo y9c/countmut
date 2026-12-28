@@ -60,11 +60,14 @@ int cm_expr_route(cm_expr *x, const bam1_t *b, const char *rname, const char *mr
 
 /* Batch version of cm_expr_route() over `len` contiguous aligned bases
  * starting at `qpos0` (reference bases `ref_seq[0..len-1]`, or NULL for 'N').
- * Writes category slot (-1 = drop, 0..CM_CAT_MAX-1 = slot) to `out_slots[0..len-1]`. */
-void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
-                        const char *mrname, int qpos0, int len,
-                        int strand_sign, const char *ref_seq,
-                        int8_t *out_slots);
+ * Returns:
+ *   -1       : all bases in the span were dropped (out_slots not needed)
+ *   0..3     : all bases routed to the same uniform slot (out_slots not needed)
+ *   -2       : mixed per-base slots written into `out_slots[0..len-1]` */
+int cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
+                       const char *mrname, int qpos0, int len,
+                       int strand_sign, const char *ref_seq,
+                       int8_t *out_slots);
 
 /* Evaluate the -p filter for one site.  `chrom` is the contig name; cnt[5] =
  * A/C/G/T/N totals across all strands and category slots; ins/del/rs/fl are

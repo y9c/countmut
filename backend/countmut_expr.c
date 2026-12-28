@@ -1772,14 +1772,11 @@ int cm_expr_route(cm_expr *x, const bam1_t *b, const char *rname, const char *mr
     return slot;
 }
 
-void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
-                        const char *mrname, int qpos0, int len,
-                        int strand_sign, const char *ref_seq,
-                        int8_t *out_slots) {
-    if (x == NULL || x->read_ref == LUA_NOREF) {
-        memset(out_slots, 0, (size_t)len);
-        return;
-    }
+int cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
+                       const char *mrname, int qpos0, int len,
+                       int strand_sign, const char *ref_seq,
+                       int8_t *out_slots) {
+    if (x == NULL || x->read_ref == LUA_NOREF) return 0;
     if (x->fast_read) {
         const fast_expr *p = (const fast_expr *)x->fast_read;
         const int n_ins = p->n_ins;
@@ -1804,6 +1801,7 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
             const int qpos = qpos0 + k;
             const char ref_ch = ref_seq ? ref_seq[k] : 'N';
             int sp = 0;
+            int used_perbase = 0;
             for (int i = 0; i < n_ins; ++i) {
                 const bc_instr *in = &ins[i];
                 switch (in->op) {
@@ -1814,12 +1812,12 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
                 case BC_PUSH_FIELD: {
                     fv v = { 0.0, NULL, FV_NUM };
                     switch (in->a) {
-                    case F_BQ:     v.num = (qpos >= 0 && qpos < lq) ? (int)qual_p[qpos] : -1; break;
+                    case F_BQ:     used_perbase = 1; v.num = (qpos >= 0 && qpos < lq) ? (int)qual_p[qpos] : -1; break;
                     case F_MAPQ:   v.num = d_mapq; break;
-                    case F_BASE:   v.t = FV_STR; v.str = (qpos >= 0 && qpos < lq) ? FBASE_STR[bam_seqi(seq_p, qpos) & 15] : "?"; break;
+                    case F_BASE:   used_perbase = 1; v.t = FV_STR; v.str = (qpos >= 0 && qpos < lq) ? FBASE_STR[bam_seqi(seq_p, qpos) & 15] : "?"; break;
                     case F_STRAND: v.num = d_strand; break;
-                    case F_QPOS:   v.num = (double)qpos; break;
-                    case F_REF:    v.t = FV_STR; v.str = fchar_s(ref_ch); break;
+                    case F_QPOS:   used_perbase = 1; v.num = (double)qpos; break;
+                    case F_REF:    used_perbase = 1; v.t = FV_STR; v.str = fchar_s(ref_ch); break;
                     case F_FLAG:   v.num = d_flag; break;
                     case F_POS:    v.num = d_pos1; break;
                     case F_QLEN:   v.num = d_lq; break;
@@ -1827,8 +1825,8 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
                     case F_R2:     v.num = d_r2; break;
                     case F_IS_REV: v.num = d_rev; break;
                     case F_NCIGAR: v.num = d_ncig; break;
-                    case F_DIST5:  v.num = (double)(rev ? (lq - qpos) : qpos); break;
-                    case F_DIST3:  v.num = (double)(rev ? qpos : (lq - qpos)); break;
+                    case F_DIST5:  used_perbase = 1; v.num = (double)(rev ? (lq - qpos) : qpos); break;
+                    case F_DIST3:  used_perbase = 1; v.num = (double)(rev ? qpos : (lq - qpos)); break;
                     default:       v.t = FV_BOOL; v.num = 0; break;
                     }
                     stack[sp++] = v;
@@ -1844,21 +1842,32 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
                     break;
                 default:
                     sp = fast_expr_run_bc(stack, sp, in);
-                    if (sp < 0) goto span_drop;
+                    if (sp < 0) {
+                        if (k == 0 && !used_perbase) return -1;
+                        goto span_drop;
+                    }
                     break;
                 }
             }
-            out_slots[k] = (int8_t)fe_result_to_slot(stack[sp - 1]);
+            {
+                int slot = fe_result_to_slot(stack[sp - 1]);
+                /* If evaluation of k==0 short-circuited on read-constant
+                 * predicates without touching any per-base field (e.g. [NS]>1
+                 * or [Yf]<1), every base in this span has the exact same slot! */
+                if (k == 0 && !used_perbase) return slot;
+                out_slots[k] = (int8_t)slot;
+            }
             continue;
         span_drop:
             out_slots[k] = -1;
         }
-        return;
+        return -2;
     }
     for (int k = 0; k < len; ++k) {
         out_slots[k] = (int8_t)cm_expr_route(x, b, rname, mrname, qpos0 + k,
                                              strand_sign, ref_seq ? ref_seq[k] : 'N');
     }
+    return -2;
 }
 
 /* Populate the per-site pile namespace (flat globals + pile.* table) used by

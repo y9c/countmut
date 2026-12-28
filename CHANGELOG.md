@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-28
+
+### Performance & Memory
+- **Key `fovl_h` directly by inline `qname` in `read-walk`.**  Eliminated
+  `qnids` lookups/inserts and per-pair `strdup`/`free` for normal overlapping
+  mate pairs.  Prevents unbounded `qnids` memory growth on deep continuous-coverage
+  BAMs where active overlaps never drop to zero; memory is now strictly
+  O(active pairs) + 384 KB ring buffer per worker.
+- **Short-circuit uniform span returns in `cm_expr_route_span`.**  When `k == 0`
+  short-circuits on read-constant predicates (e.g. `[NS] > 1` or `[Yf] < 1`)
+  without touching any per-base field, the entire CIGAR span returns a uniform
+  slot (`-1` or `0..3`) immediately, skipping all remaining bases.
+- **Direct ring-buffer writes in `use_fovl` and `frag_ovl_flush`.**
+
 ## [0.3.7] - 2026-12-28
 
 ### Performance
