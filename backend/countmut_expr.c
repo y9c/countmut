@@ -110,12 +110,31 @@ typedef struct fnode {
  * value-returning semantics, supporting 0..3 routers and hoisted aux tags). */
 typedef struct { uint8_t op; int32_t a; } bc_instr;
 #define FE_MAX_TAGS 16
+typedef struct fast_span_plan_s fast_span_plan_t;
 typedef struct {
     bc_instr *ins; int n_ins, cap;
     double *nums; int n_nums, num_cap;
     char **strs; int n_strs, str_cap;
     char tags[FE_MAX_TAGS][3]; int n_tags;
+    fast_span_plan_t *plan; /* specialized native per-base span evaluator (NULL = general VM) */
 } fast_expr;
+
+/* Specialized native span plan for read-level filters/routers of the form:
+ *   [guard_read and] ((cond_read and bq/qpos/qlen-qpos/dist5/dist3 bounds) [and V_true or V_false])
+ * Evaluates guard_read & cond_read ONCE per read, folds qpos/tail/dist5/dist3
+ * into a single [ok_lo, ok_hi] interval, and scans qual_p[] in a tight native
+ * C loop (~2 cycles/base vs ~220 cycles/base for the general bytecode VM). */
+struct fast_span_plan_s {
+    fast_expr *guard;      /* optional outer read-const guard (false -> -1) */
+    fast_expr *cond_read;  /* optional inner read-const conjunction (false -> val_false) */
+    int val_true;          /* slot 0..3 when all bounds pass */
+    int val_false;         /* slot -1 or 0..3 when any bound fails */
+    int min_bq, max_bq;    /* inclusive quality bounds (default 0..255) */
+    int min_qpos;          /* qpos >= min_qpos (default 0) */
+    int min_tail;          /* qlen - qpos >= min_tail (default 0) */
+    int min_dist5;         /* dist5 >= min_dist5 (default 0) */
+    int min_dist3;         /* dist3 >= min_dist3 (default 0) */
+};
 
 enum {
     BC_PUSH_NUM, BC_PUSH_STR, BC_PUSH_FIELD, BC_PUSH_TAG, BC_PUSH_EXISTS,
@@ -532,6 +551,153 @@ static int fnode_max_depth(const fnode *n) {
     return 1 + (ld > rd ? ld : rd);
 }
 
+static void fast_expr_free(fast_expr *e);
+
+static int fnode_is_read_const(const fnode *n) {
+    if (!n) return 1;
+    if (n->type == FN_FIELD) {
+        if (n->field == F_BQ || n->field == F_QPOS || n->field == F_BASE
+            || n->field == F_REF || n->field == F_DIST5 || n->field == F_DIST3)
+            return 0;
+    }
+    return fnode_is_read_const(n->l) && fnode_is_read_const(n->r);
+}
+
+static fast_expr *fast_expr_compile_nodes(const fnode *const *nodes, int nn) {
+    if (nn <= 0) return NULL;
+    fast_expr *e = (fast_expr *)calloc(1, sizeof(fast_expr));
+    int jpos[64];
+    int nj = 0;
+    for (int i = 0; i < nn; ++i) {
+        if (!bc_compile(e, nodes[i])) { fast_expr_free(e); return NULL; }
+        if (i + 1 < nn) {
+            if (nj >= 64) { fast_expr_free(e); return NULL; }
+            jpos[nj++] = e->n_ins;
+            bc_emit(e, BC_JZ_KEEP, 0);
+        }
+    }
+    for (int i = 0; i < nj; ++i) e->ins[jpos[i]].a = e->n_ins;
+    return e;
+}
+
+static void fnode_flatten_and(const fnode *n, const fnode **out, int *cnt, int cap) {
+    if (!n) return;
+    if (n->type == FN_AND) {
+        fnode_flatten_and(n->l, out, cnt, cap);
+        fnode_flatten_and(n->r, out, cnt, cap);
+    } else if (*cnt < cap) {
+        out[(*cnt)++] = n;
+    }
+}
+
+static int fnode_exact_int(const fnode *n, int *out) {
+    if (!n || n->type != FN_CONST || n->val.t != FV_NUM) return 0;
+    int iv = (int)n->val.num;
+    if ((double)iv != n->val.num) return 0;
+    *out = iv;
+    return 1;
+}
+
+static fast_span_plan_t *fast_span_plan_compile(const fnode *root) {
+    if (!root || fnode_is_read_const(root)) return NULL;
+    const fnode *guards[32]; int ng = 0;
+    const fnode *body = root;
+    /* Strip leading read-constant outer guards: G1 and G2 and Body */
+    while (body && body->type == FN_AND && fnode_is_read_const(body->l)) {
+        if (ng >= 32) return NULL;
+        guards[ng++] = body->l;
+        body = body->r;
+    }
+    if (!body) return NULL;
+
+    int val_true = 0, val_false = -1;
+    const fnode *cond = body;
+    /* Check ternary router: (Cond and V_true) or V_false */
+    if (body->type == FN_OR && body->l && body->l->type == FN_AND) {
+        int vt = 0, vf = 0;
+        if (fnode_exact_int(body->l->r, &vt) && fnode_exact_int(body->r, &vf)
+            && vt >= 0 && vt < CM_CAT_MAX && vf >= 0 && vf < CM_CAT_MAX) {
+            val_true = vt; val_false = vf;
+            cond = body->l->l;
+        }
+    }
+
+    const fnode *terms[64]; int nt = 0;
+    fnode_flatten_and(cond, terms, &nt, 64);
+    if (nt == 0 || nt >= 64) return NULL;
+
+    const fnode *cread[64]; int ncr = 0;
+    int min_bq = 0, max_bq = 255;
+    int min_qpos = 0, min_tail = 0, min_dist5 = 0, min_dist3 = 0;
+    int any_perbase = 0;
+
+    for (int i = 0; i < nt; ++i) {
+        const fnode *t = terms[i];
+        if (fnode_is_read_const(t)) {
+            cread[ncr++] = t;
+            continue;
+        }
+        if (t->type != FN_CMP || !t->l || !t->r) return NULL;
+        int k = 0;
+        if (!fnode_exact_int(t->r, &k)) return NULL;
+        int op = t->op; /* 0:== 1:~= 2:> 3:< 4:>= 5:<= */
+        if (t->l->type == FN_FIELD) {
+            int f = t->l->field;
+            if (f == F_BQ) {
+                any_perbase = 1;
+                if (op == 4) { if (k > min_bq) min_bq = k; }
+                else if (op == 2) { if (k + 1 > min_bq) min_bq = k + 1; }
+                else if (op == 5) { if (k < max_bq) max_bq = k; }
+                else if (op == 3) { if (k - 1 < max_bq) max_bq = k - 1; }
+                else return NULL;
+            } else if (f == F_QPOS) {
+                any_perbase = 1;
+                if (op == 4) { if (k > min_qpos) min_qpos = k; }
+                else if (op == 2) { if (k + 1 > min_qpos) min_qpos = k + 1; }
+                else return NULL;
+            } else if (f == F_DIST5) {
+                any_perbase = 1;
+                if (op == 4) { if (k > min_dist5) min_dist5 = k; }
+                else if (op == 2) { if (k + 1 > min_dist5) min_dist5 = k + 1; }
+                else return NULL;
+            } else if (f == F_DIST3) {
+                any_perbase = 1;
+                if (op == 4) { if (k > min_dist3) min_dist3 = k; }
+                else if (op == 2) { if (k + 1 > min_dist3) min_dist3 = k + 1; }
+                else return NULL;
+            } else {
+                return NULL;
+            }
+        } else if (t->l->type == FN_BINOP && t->l->op == BC_SUB
+                   && t->l->l && t->l->l->type == FN_FIELD && t->l->l->field == F_QLEN
+                   && t->l->r && t->l->r->type == FN_FIELD && t->l->r->field == F_QPOS) {
+            any_perbase = 1;
+            if (op == 2) { if (k + 1 > min_tail) min_tail = k + 1; }
+            else if (op == 4) { if (k > min_tail) min_tail = k; }
+            else return NULL;
+        } else {
+            return NULL;
+        }
+    }
+    if (!any_perbase) return NULL;
+
+    fast_span_plan_t *pl = (fast_span_plan_t *)calloc(1, sizeof(fast_span_plan_t));
+    if (ng > 0) {
+        pl->guard = fast_expr_compile_nodes(guards, ng);
+        if (!pl->guard) { free(pl); return NULL; }
+    }
+    if (ncr > 0) {
+        pl->cond_read = fast_expr_compile_nodes(cread, ncr);
+        if (!pl->cond_read) { fast_expr_free(pl->guard); free(pl); return NULL; }
+    }
+    pl->val_true = val_true;
+    pl->val_false = val_false;
+    pl->min_bq = min_bq; pl->max_bq = max_bq;
+    pl->min_qpos = min_qpos; pl->min_tail = min_tail;
+    pl->min_dist5 = min_dist5; pl->min_dist3 = min_dist3;
+    return pl;
+}
+
 /* compile source to a bytecode fast_expr, or NULL if unsupported */
 static fast_expr *fast_expr_compile(const char *src, ffield_fn fn) {
     if (!src || !*src) return NULL;
@@ -548,11 +714,17 @@ static fast_expr *fast_expr_compile(const char *src, ffield_fn fn) {
         free(e->strs); free(e);
         return NULL;
     }
+    if (fn == ffield_read) e->plan = fast_span_plan_compile(root);
     fnode_free(root);
     return e;
 }
 static void fast_expr_free(fast_expr *e) {
     if (!e) return;
+    if (e->plan) {
+        fast_expr_free(e->plan->guard);
+        fast_expr_free(e->plan->cond_read);
+        free(e->plan);
+    }
     free(e->ins); free(e->nums);
     for (int i = 0; i < e->n_strs; ++i) free(e->strs[i]);
     free(e->strs); free(e);
@@ -1341,14 +1513,15 @@ enum {
     FO_BASE, FO_DEPTH, FO_INS, FO_DEL, FO_RS, FO_FAIL,
     FO_TOT_BASE,  /* param = 0..4 (a..n) */
     FO_CAT_BASE,  /* param = (cat << 3) | base */
+    FO_STRAND_CAT,/* param = '+' (cat<<3)|base, param2 = '-' (cat<<3)|base */
     FO_EXPR       /* compiled fast_expr over pile/category fields */
 };
 typedef struct {
-    uint8_t kind; uint8_t param;
+    uint8_t kind; uint8_t param; uint8_t param2; uint8_t param3;
     char *lit; size_t lit_len;
     fast_expr *expr;
 } fo_seg;
-typedef struct { fo_seg *segs; int n, cap; } fast_out;
+typedef struct { fo_seg *segs; int n, cap; int needs_tot; } fast_out;
 
 static void fast_out_free(fast_out *fo) {
     if (!fo) return;
@@ -1358,15 +1531,61 @@ static void fast_out_free(fast_out *fo) {
     }
     free(fo->segs); free(fo);
 }
-static void fo_push(fast_out *fo, uint8_t kind, uint8_t param, const char *lit, size_t len, fast_expr *expr) {
+static void fo_push(fast_out *fo, uint8_t kind, uint8_t param, uint8_t param2, uint8_t param3,
+                    const char *lit, size_t len, fast_expr *expr) {
     if (fo->n == fo->cap) {
         fo->cap = fo->cap ? fo->cap * 2 : 16;
         fo->segs = (fo_seg *)realloc(fo->segs, (size_t)fo->cap * sizeof(fo_seg));
     }
     fo_seg *s = &fo->segs[fo->n++];
-    s->kind = kind; s->param = param; s->expr = expr;
+    s->kind = kind; s->param = param; s->param2 = param2; s->param3 = param3; s->expr = expr;
     if (lit) { s->lit = (char *)malloc(len + 1); memcpy(s->lit, lit, len); s->lit[len] = 0; s->lit_len = len; }
     else { s->lit = NULL; s->lit_len = 0; }
+    if (kind == FO_DEPTH || kind == FO_TOT_BASE || kind == FO_EXPR) fo->needs_tot = 1;
+}
+static int fo_parse_cell(const char *s, size_t len, uint8_t *kind, uint8_t *param);
+/* Recognize `{strand_code == 1 and X or Y}` and `{strand_code == -1 and X or Y}`
+ * where X and Y are per-category base counts (e.g. a0/t0, c.1/g.1). */
+static int fo_parse_strand_cat(const char *s, size_t len, uint8_t *p_plus, uint8_t *p_minus, uint8_t *p_un) {
+    char buf[128];
+    if (len == 0 || len >= sizeof(buf)) return 0;
+    memcpy(buf, s, len); buf[len] = 0;
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "strand_code", 11) != 0) return 0;
+    p += 11;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p[0] != '=' || p[1] != '=') return 0;
+    p += 2;
+    while (*p == ' ' || *p == '\t') p++;
+    int is_minus = 0;
+    if (p[0] == '-' && p[1] == '1') { is_minus = 1; p += 2; }
+    else if (p[0] == '1') { is_minus = 0; p += 1; }
+    else return 0;
+    if (*p != ' ' && *p != '\t') return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "and", 3) != 0 || (p[3] != ' ' && p[3] != '\t')) return 0;
+    p += 3;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *x0 = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    size_t xl = (size_t)(p - x0);
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "or", 2) != 0 || (p[2] != ' ' && p[2] != '\t')) return 0;
+    p += 2;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *y0 = p;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    size_t yl = (size_t)(p - y0);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '\0') return 0;
+    uint8_t kx = 0, px = 0, ky = 0, py = 0;
+    if (!fo_parse_cell(x0, xl, &kx, &px) || kx != FO_CAT_BASE) return 0;
+    if (!fo_parse_cell(y0, yl, &ky, &py) || ky != FO_CAT_BASE) return 0;
+    *p_un = py; /* strand_code == 0 -> false branch Y */
+    if (is_minus) { *p_minus = px; *p_plus = py; }
+    else { *p_plus = px; *p_minus = py; }
+    return 1;
 }
 static int fo_parse_cell(const char *s, size_t len, uint8_t *kind, uint8_t *param) {
     while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
@@ -1409,7 +1628,7 @@ static fast_out *fast_out_compile(const char *tpl) {
     while (i < n) {
         if (tpl[i] == '{') {
             if (i + 1 < n && tpl[i + 1] == '{') { lbuf[llen++] = '{'; i += 2; continue; }
-            if (llen > 0) { fo_push(fo, FO_LIT, 0, lbuf, llen, NULL); llen = 0; }
+            if (llen > 0) { fo_push(fo, FO_LIT, 0, 0, 0, lbuf, llen, NULL); llen = 0; }
             size_t e = i + 1;
             char q = 0;
             while (e < n) {
@@ -1419,17 +1638,19 @@ static fast_out *fast_out_compile(const char *tpl) {
                 e++;
             }
             if (e >= n) { free(lbuf); fast_out_free(fo); return NULL; }
-            uint8_t kind = 0, param = 0;
+            uint8_t kind = 0, param = 0, param2 = 0, param3 = 0;
             size_t clen = e - i - 1;
             if (fo_parse_cell(tpl + i + 1, clen, &kind, &param)) {
-                fo_push(fo, kind, param, NULL, 0, NULL);
+                fo_push(fo, kind, param, 0, 0, NULL, 0, NULL);
+            } else if (fo_parse_strand_cat(tpl + i + 1, clen, &param, &param2, &param3)) {
+                fo_push(fo, FO_STRAND_CAT, param, param2, param3, NULL, 0, NULL);
             } else {
                 char *cbuf = (char *)malloc(clen + 1);
                 memcpy(cbuf, tpl + i + 1, clen); cbuf[clen] = 0;
                 fast_expr *fe = fast_expr_compile(cbuf, ffield_pile);
                 free(cbuf);
                 if (!fe) { free(lbuf); fast_out_free(fo); return NULL; }
-                fo_push(fo, FO_EXPR, 0, NULL, 0, fe);
+                fo_push(fo, FO_EXPR, 0, 0, 0, NULL, 0, fe);
             }
             i = e + 1;
         } else if (tpl[i] == '}' && i + 1 < n && tpl[i + 1] == '}') {
@@ -1443,7 +1664,7 @@ static fast_out *fast_out_compile(const char *tpl) {
             lbuf[llen++] = tpl[i++];
         }
     }
-    if (llen > 0) fo_push(fo, FO_LIT, 0, lbuf, llen, NULL);
+    if (llen > 0) fo_push(fo, FO_LIT, 0, 0, 0, lbuf, llen, NULL);
     free(lbuf);
     return fo;
 }
@@ -1505,6 +1726,11 @@ static int fast_out_emit(const fast_out *fo, const char *chrom, int64_t pos, cha
         case FO_CAT_BASE:
             p = fo_put_i64(p, cnt[s->param >> 3][s->param & 7]);
             break;
+        case FO_STRAND_CAT: {
+            uint8_t pr = (strand_s == 0) ? s->param : (strand_s == 1 ? s->param2 : s->param3);
+            p = fo_put_i64(p, cnt[pr >> 3][pr & 7]);
+            break;
+        }
         case FO_INS: p = fo_put_i64(p, ins); break;
         case FO_DEL: p = fo_put_i64(p, del); break;
         case FO_RS:  p = fo_put_i64(p, rs); break;
@@ -1699,6 +1925,14 @@ int cm_expr_pile_rejects_empty_bases(const cm_expr *x) {
     if (fast_pile_eval(fp, "", 0, 'N', 'N', "", z, 0, 0, 0, 0, 0, -1)) return 0;
     return 1;
 }
+int cm_expr_pile_needs_motif(const cm_expr *x) {
+    if (!x || x->pile_ref == LUA_NOREF) return 0;
+    if (!x->fast_pile) return 1; /* Lua fallback may read motif */
+    const fast_expr *fp = (const fast_expr *)x->fast_pile;
+    for (int i = 0; i < fp->n_ins; ++i)
+        if (fp->ins[i].op == BC_PUSH_FIELD && fp->ins[i].a == FP_MOTIF) return 1;
+    return 0;
+}
 int cm_expr_has_output(const cm_expr *x) { return x != NULL && x->output_ref != LUA_NOREF; }
 
 int cm_expr_read_constant(const cm_expr *x) {
@@ -1873,9 +2107,67 @@ int cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
     if (x == NULL || x->read_ref == LUA_NOREF) return 0;
     if (x->fast_read) {
         const fast_expr *p = (const fast_expr *)x->fast_read;
+        const int lq = (int)b->core.l_qseq;
+        if (p->plan) {
+            const fast_span_plan_t *pl = p->plan;
+            if (pl->guard && fast_expr_eval(pl->guard, b, 0, strand_sign, 'N', lq) < 0)
+                return -1;
+            if (pl->cond_read && fast_expr_eval(pl->cond_read, b, 0, strand_sign, 'N', lq) < 0)
+                return pl->val_false;
+            if (pl->min_bq > pl->max_bq || pl->min_bq > 255 || pl->max_bq < 0)
+                return pl->val_false;
+            int ok_lo = pl->min_qpos;
+            int ok_hi = lq - pl->min_tail;
+            if (ok_hi >= lq) ok_hi = lq - 1;
+            if (pl->min_dist5 > 0 || pl->min_dist3 > 0) {
+                if (bam_is_rev(b)) {
+                    if (pl->min_dist3 > ok_lo) ok_lo = pl->min_dist3;
+                    if (lq - pl->min_dist5 < ok_hi) ok_hi = lq - pl->min_dist5;
+                } else {
+                    if (pl->min_dist5 > ok_lo) ok_lo = pl->min_dist5;
+                    if (lq - pl->min_dist3 < ok_hi) ok_hi = lq - pl->min_dist3;
+                }
+            }
+            int k_lo = (ok_lo > qpos0) ? (ok_lo - qpos0) : 0;
+            int k_hi = (ok_hi + 1 < qpos0 + len) ? (ok_hi + 1 - qpos0) : len;
+            if (k_lo < 0) k_lo = 0;
+            if (k_hi > len) k_hi = len;
+            if (k_lo >= k_hi) return pl->val_false;
+            const int8_t vt = (int8_t)pl->val_true, vf = (int8_t)pl->val_false;
+            if (pl->min_bq <= 0 && pl->max_bq >= 255) {
+                if (k_lo == 0 && k_hi == len) return pl->val_true;
+                for (int k = 0; k < k_lo; ++k) out_slots[k] = vf;
+                for (int k = k_lo; k < k_hi; ++k) out_slots[k] = vt;
+                for (int k = k_hi; k < len; ++k) out_slots[k] = vf;
+                return -2;
+            }
+            const uint8_t *qp = bam_get_qual(b) + qpos0;
+            const uint8_t loq = (uint8_t)(pl->min_bq > 0 ? pl->min_bq : 0);
+            const uint8_t hiq = (uint8_t)(pl->max_bq < 255 ? pl->max_bq : 255);
+            for (int k = 0; k < k_lo; ++k) out_slots[k] = vf;
+            int all_same = (k_lo == 0 && k_hi == len);
+            int8_t first = vt;
+            if (hiq == 255) {
+                for (int k = k_lo; k < k_hi; ++k) {
+                    int8_t v = (qp[k] >= loq) ? vt : vf;
+                    out_slots[k] = v;
+                    if (k == k_lo) first = v;
+                    else if (v != first) all_same = 0;
+                }
+            } else {
+                for (int k = k_lo; k < k_hi; ++k) {
+                    uint8_t q = qp[k];
+                    int8_t v = (q >= loq && q <= hiq) ? vt : vf;
+                    out_slots[k] = v;
+                    if (k == k_lo) first = v;
+                    else if (v != first) all_same = 0;
+                }
+            }
+            for (int k = k_hi; k < len; ++k) out_slots[k] = vf;
+            return all_same ? (int)first : -2;
+        }
         const int n_ins = p->n_ins;
         const bc_instr *ins = p->ins;
-        const int lq = (int)b->core.l_qseq;
         const uint8_t *qual_p = bam_get_qual(b);
         const uint8_t *seq_p = bam_get_seq(b);
         const int rev = bam_is_rev(b) ? 1 : 0;

@@ -257,8 +257,20 @@ def run_backend(
     rows = 0
     if output:
         if os.path.exists(output):
-            with open(output) as fh:
-                rows = _count_data_rows(fh, ecfg)
+            if ecfg.vcf:
+                with open(output) as fh:
+                    rows = _count_data_rows(fh, ecfg)
+            else:
+                # Fast binary newline count (avoids UTF-8 decoding 50+ MB files)
+                total = 0
+                with open(output, "rb") as fh:
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        total += chunk.count(b"\n")
+                has_header = (not ecfg.output_expr) or bool(ecfg.fmt_header)
+                rows = max(0, total - (1 if has_header else 0))
     else:
         rows = _count_data_rows(stdout.splitlines(), ecfg)
 

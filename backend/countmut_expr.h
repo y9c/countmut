@@ -41,6 +41,8 @@ int cm_expr_has_pile(const cm_expr *x);
  * (independent of ref_skip/pos/ref/motif), allowing lossless skipping of
  * pure-intron positions in read-walk. */
 int cm_expr_pile_rejects_empty_bases(const cm_expr *x);
+/* True if -p references `motif` (or falls back to Lua). */
+int cm_expr_pile_needs_motif(const cm_expr *x);
 /* True if an output-row template (-o) is configured and compiled. */
 int cm_expr_has_output(const cm_expr *x);
 

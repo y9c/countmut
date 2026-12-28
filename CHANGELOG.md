@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.10] - 2026-12-29
+
+### Performance
+- **Specialized native per-base span evaluator (`fast_span_plan_t`) for `-e`.**
+  Automatically compiles read-level filters/routers of the form
+  `[guard_read and] ((cond_read and bq/qpos/qlen-qpos/dist5/dist3 bounds) [and V_true or V_false])`
+  from the AST into a read-once guard/predicate + folded `[ok_lo, ok_hi]` query
+  window + tight native `uint8_t` quality scan (~2 cycles/base vs ~220 cycles/base
+  in the general bytecode interpreter), cutting `-e` evaluation time by **50×–80×**.
+- **Early `--target-base` gate, lazy `motif` construction, and `memcpy` fast motif (both engines).**
+  Checks `--target-base` before `bed_overlap` and `-p` evaluation (and before
+  walking reads per column in `pileup`), skips `motif_buf` construction when `-p`
+  does not reference `motif` (`cm_expr_pile_needs_motif`), and uses `memcpy`
+  directly from the pre-uppercased shared FASTA cache.
+- **Specialized `FO_STRAND_CAT` in `fast_out`.**
+  Pre-compiles `{strand_code == ±1 and X or Y}` per-category columns directly to
+  an O(1) indexed lookup (zero VM instructions, zero `tot[5]` summation).
+- **Zero-rich fast CLI entrypoint (`countmut._entry:entrypoint`) with `os.execv`.**
+  Normal batch invocations parse standard CLI flags with stdlib only and
+  `os.execv` directly into `countmut_core` (~25 ms startup vs ~500 ms importing
+  `rich_click`/`rich`), while `--help`, `--version`, and errors fall back to the
+  full `rich_click` UI. Also accelerated `run_backend()` row counting via binary
+  chunk newline scanning.
+- **Real `sycamore2` (`cnode24`, 4 threads, 6 real BAMs) results (372/372 runs 100% SHA256 identical):**
+  - Total wall time: `v0.3.5 pileup` 24.95s → `v0.3.8 pileup` 18.11s → `v0.3.9 read-walk` 8.10s → **`v0.3.10 read-walk` 3.33s** (**7.49× faster than v0.3.5**, **2.43× faster than v0.3.9**, **2.55× faster than v0.3.10 pileup**).
+  - `v0.3.10 pileup` also improved from 18.11s → **8.48s** (**2.14× faster**).
+  - All 6 real BAMs finish in **< 0.8s** each (`cam` 0.778s / 59 MiB, `etam` 0.433s / 36 MiB, `ubs` 0.521s / 58 MiB, `hp` 0.556s / 22 MiB, `dna` 0.421s / 22 MiB, `mixed` 0.620s / 22 MiB).
+
 ## [0.3.9] - 2026-12-29
 
 ### Performance & Memory (Real RNA-seq & DNA-seq Benchmark Driven)

@@ -371,6 +371,39 @@ static void write_header(FILE *fp, const cm_config *cfg) {
     }
 }
 
+static inline const char *build_motif_fwd(worker_t *w, int64_t pos, int pad) {
+    if (w->chr_len <= 0 || !w->chr_seq) return NULL;
+    int mlen = pad * 2 + 1;
+    int64_t lo = pos - pad;
+    if (lo >= 0 && lo + mlen <= w->chr_len) {
+        memcpy(w->motif_buf, w->chr_seq + lo, (size_t)mlen);
+    } else {
+        for (int k2 = 0; k2 < mlen; ++k2) {
+            int64_t p2 = lo + k2;
+            w->motif_buf[k2] = (p2 < 0 || p2 >= w->chr_len) ? 'N' : w->chr_seq[p2];
+        }
+    }
+    w->motif_buf[mlen] = 0;
+    return w->motif_buf;
+}
+static inline const char *build_motif_rc(worker_t *w, int64_t pos, int pad) {
+    if (w->chr_len <= 0 || !w->chr_seq) return NULL;
+    int mlen = pad * 2 + 1;
+    int64_t lo = pos - pad;
+    if (lo >= 0 && lo + mlen <= w->chr_len) {
+        const char *src = w->chr_seq + lo;
+        for (int k2 = 0; k2 < mlen; ++k2)
+            w->motif_rc_buf[k2] = rc_nt(src[mlen - 1 - k2]);
+    } else {
+        for (int k2 = 0; k2 < mlen; ++k2) {
+            int64_t p2 = lo + (mlen - 1 - k2);
+            w->motif_rc_buf[k2] = (p2 < 0 || p2 >= w->chr_len) ? 'N' : rc_nt(w->chr_seq[p2]);
+        }
+    }
+    w->motif_rc_buf[mlen] = 0;
+    return w->motif_rc_buf;
+}
+
 /* Emit one site -- shared by the pileup engine and the read-walk engine so the
  * two walks produce identical rows. */
 static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *fp,
@@ -379,26 +412,8 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
     /* custom output template (-o): evaluate it per emitted strand and write
      * exactly what it returns; bypasses the built-in formats. */
     if (w != NULL && w->expr && cm_expr_has_output(w->expr)) {
-        /* Reference-forward motif window for {motif} (built whenever the
-         * sequence is available, not only in the legacy conversion view);
-         * the minus-strand row gets its reverse complement (parity with the
-         * bisulfite reformat bridge). */
-        const char *motif = NULL;
-        if (w->chr_len > 0) {
-            int mlen = cfg->pad * 2 + 1;
-            for (int k2 = (int)pos - cfg->pad; k2 < (int)pos + cfg->pad + 1; ++k2)
-                w->motif_buf[k2 - ((int)pos - cfg->pad)] =
-                    (k2 < 0 || k2 >= w->chr_len) ? 'N' : (char)toupper((unsigned char)w->chr_seq[k2]);
-            w->motif_buf[mlen] = 0;
-            motif = w->motif_buf;
-        }
-        /* No ref/mut targets in the template path (unified counter): the
-         * derived u/m/o fields stay off for template rows. */
         int refi = -1, muti = -1;
         if (cfg->strandless) {
-            /* Strandless: combine both strands into one row (parity with the
-             * built-in composition format).  The motif is reference-forward
-             * (no reverse complement needed). */
             int cnt[CM_CAT_MAX][5] = {0};
             int ins = 0, del = 0, rs = 0, fl = 0;
             if (emit_plus) {
@@ -415,6 +430,7 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
             for (int c = 0; c < CM_CAT_MAX; ++c)
                 for (int b = 0; b < 5; ++b) sdepth += cnt[c][b];
             if (sdepth == 0) return;
+            const char *motif = build_motif_fwd(w, pos, cfg->pad);
             cm_expr_output(w->expr, hdr->target_name[tid], pos, ref_ch, motif,
                            cnt, ins, del, rs, fl, refi, muti, -1, fp);
         } else {
@@ -422,10 +438,6 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
             for (int s = 0; s < 2; ++s) {
                 if (s == 0 && !emit_plus) continue;
                 if (s == 1 && !emit_minus) continue;
-                /* target_base: emit only the strand whose reference base (on that
-                 * strand) equals the target.  For m6A (target A) this keeps the
-                 * '+' strand A-site (genomic ref A) and the '-' strand A-site
-                 * (genomic ref T), dropping the spurious complement-strand rows. */
                 if (cfg->target_base >= 0) {
                     char sref = (s == 0) ? ref_ch : rc_nt(ref_ch);
                     if (base_to_index((char)sref) != cfg->target_base) continue;
@@ -434,14 +446,8 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
                 for (int c = 0; c < CM_CAT_MAX; ++c)
                     for (int b = 0; b < 5; ++b) sdepth += site->cnt[s][c][b];
                 if (sdepth == 0) continue;   /* match the built-in formats: skip empty strands */
-                const char *mot_s = motif;
-                if (motif && s == 1) {       /* minus strand: reverse complement */
-                    int mlen = cfg->pad * 2 + 1;
-                    for (int k2 = 0; k2 < mlen; ++k2)
-                        w->motif_rc_buf[k2] = rc_nt(motif[mlen - 1 - k2]);
-                    w->motif_rc_buf[mlen] = 0;
-                    mot_s = w->motif_rc_buf;
-                }
+                const char *mot_s = (s == 0) ? build_motif_fwd(w, pos, cfg->pad)
+                                             : build_motif_rc(w, pos, cfg->pad);
                 cm_expr_output(w->expr, hdr->target_name[tid], pos, ref_ch, mot_s,
                                site->cnt[s], site->ins[s], site->del[s],
                                site->refskip[s], site->fail[s], refi, muti, s, fp);
@@ -571,20 +577,12 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
  * bits are set (no strand filtering). */
 static int expr_pile_apply_strands(cm_expr *x, const cm_config *cfg, worker_t *w,
                                    const char *chrom, const site_t *site,
-                                   int64_t pos, char ref_ch) {
-    if (x == NULL || !cm_expr_has_pile(x)) return 3;   /* both strands */
-    const char *motif = NULL;
-    int mlen = cfg->pad * 2 + 1;
-    if (w->chr_len > 0 && w->chr_seq) {   /* motif window for -p/-o expressions (ref-forward) */
-        for (int k2 = (int)pos - cfg->pad; k2 < (int)pos + cfg->pad + 1; ++k2) {
-            w->motif_buf[k2 - ((int)pos - cfg->pad)] =
-                (k2 < 0 || k2 >= w->chr_len) ? 'N' : (char)toupper((unsigned char)w->chr_seq[k2]);
-        }
-        w->motif_buf[mlen] = 0;
-        motif = w->motif_buf;
-    }
+                                   int64_t pos, char ref_ch, int strand_mask) {
+    if (x == NULL || !cm_expr_has_pile(x)) return strand_mask;
+    int need_mot = cm_expr_pile_needs_motif(x);
     int refi = -1, muti = -1;   /* no ref/mut targets in the unified counter */
     if (cfg->strandless || cfg->out == CM_OUT_ALLELE) {
+        const char *motif = need_mot ? build_motif_fwd(w, pos, cfg->pad) : NULL;
         int cnt[5] = {0};
         int ins = 0, del = 0, rs = 0, fl = 0;
         if (cfg->strand_process != CM_STRAND_REVERSE) {
@@ -598,21 +596,18 @@ static int expr_pile_apply_strands(cm_expr *x, const cm_config *cfg, worker_t *w
             ins += site->ins[1]; del += site->del[1]; rs += site->refskip[1]; fl += site->fail[1];
         }
         return cm_expr_pile(x, chrom, pos, ref_ch, motif, cnt, ins, del, rs, fl,
-                            refi, muti) ? 3 : 0;
+                            refi, muti) ? strand_mask : 0;
     }
     int mask = 0;
     for (int s = 0; s < 2; ++s) {
+        if (!(strand_mask & (1 << s))) continue;
         int cnt[5] = {0};
         int ins = site->ins[s], del = site->del[s], rs = site->refskip[s], fl = site->fail[s];
         for (int c = 0; c < CM_CAT_MAX; ++c)
             for (int b = 0; b < 5; ++b) cnt[b] += site->cnt[s][c][b];
-        const char *mot_s = motif;
-        if (motif && s == 1) {
-            for (int k2 = 0; k2 < mlen; ++k2)
-                w->motif_rc_buf[k2] = rc_nt(motif[mlen - 1 - k2]);
-            w->motif_rc_buf[mlen] = 0;
-            mot_s = w->motif_rc_buf;
-        }
+        const char *mot_s = NULL;
+        if (need_mot) mot_s = (s == 0) ? build_motif_fwd(w, pos, cfg->pad)
+                                       : build_motif_rc(w, pos, cfg->pad);
         if (cm_expr_pile_strand(x, chrom, pos, ref_ch, mot_s, cnt, ins, del, rs, fl,
                                 refi, muti, s))
             mask |= (1 << s);
@@ -675,6 +670,12 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
         if (pos < beg || pos >= end) continue;
         if (w->last_tid != tid) load_chr_seq(w, hdr, tid);
         if (!w->chr_seq || w->chr_len <= 0 || pos >= w->chr_len) continue;
+        const char ref_ch_early = w->chr_seq[pos];
+        if (cfg->target_base >= 0 && !cfg->strandless && cfg->out != CM_OUT_ALLELE) {
+            if (base_to_index(ref_ch_early) != cfg->target_base
+                && base_to_index(rc_nt(ref_ch_early)) != cfg->target_base)
+                continue;
+        }
         /* BED region restriction (pbr -b include / -x exclude) */
         if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], pos, pos + 1)) continue;
         if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], pos, pos + 1)) continue;
@@ -823,10 +824,13 @@ emit_plp_site:
         /* ---------- emit ---------- */
         int emit_plus = cfg->strand_process != CM_STRAND_REVERSE;
         int emit_minus = cfg->strand_process != CM_STRAND_FORWARD;
-        /* -p site filter (per-strand): keep the site if either strand passes,
-         * then emit only the passing strand(s). */
+        if (cfg->target_base >= 0 && !cfg->strandless && cfg->out != CM_OUT_ALLELE) {
+            emit_plus = emit_plus && (base_to_index(ref_ch) == cfg->target_base);
+            emit_minus = emit_minus && (base_to_index(rc_nt(ref_ch)) == cfg->target_base);
+            if (!emit_plus && !emit_minus) continue;
+        }
         int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
-                                            &site, pos, ref_ch);
+                                            &site, pos, ref_ch, (emit_plus ? 1 : 0) | (emit_minus ? 2 : 0));
         if (smask == 0) continue;
         emit_plus = emit_plus && (smask & 1);
         emit_minus = emit_minus && (smask & 2);
@@ -1047,12 +1051,18 @@ static inline void sm_emit_one(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr
                                int emit_plus, int emit_minus) {
     if (pos >= 0 && pos < w->chr_len) {
         char ref_ch = w->chr_seq[pos];
+        if (cfg->target_base >= 0 && !cfg->strandless && cfg->out != CM_OUT_ALLELE) {
+            emit_plus = emit_plus && (base_to_index(ref_ch) == cfg->target_base);
+            emit_minus = emit_minus && (base_to_index(rc_nt(ref_ch)) == cfg->target_base);
+            if (!emit_plus && !emit_minus) return;
+        }
         int bed_ok = 1;
         if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) bed_ok = 0;
         if (bed_ok && w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) bed_ok = 0;
         if (bed_ok) {
             int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
-                                                st, pos, ref_ch);
+                                                st, pos, ref_ch,
+                                                (emit_plus ? 1 : 0) | (emit_minus ? 2 : 0));
             if (smask) {
                 emit_site(w, cfg, hdr, fp, tid, pos, ref_ch, st,
                           emit_plus && (smask & 1), emit_minus && (smask & 2));
