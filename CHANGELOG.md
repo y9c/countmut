@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-28
+
+### Performance
+- **Zero-Lua C bytecode for aux tags (`[XX]`/`tag`/`exists`) and `0..3` group routers.**
+  Added short-circuit value-returning `and`/`or` (`BC_JZ_KEEP`/`BC_JNZ_KEEP`) and
+  per-read hoisted aux-tag loading (`fe_load_tags`) to `fast_expr`, compiling
+  full bisulfite/m6A 2-group routers (e.g. `([NS] <= 1) and (([Yf] >= 1 and [Zf] <= 3 and bq >= 20 ...) and 1 or 0)`)
+  directly to native C bytecode with 1 `bam_aux_get` per read and zero Lua VM calls.
+- **Zero-Lua native C `-o` template formatter (`fast_out`).**  Compiles standard
+  `--output-format` row templates (`{chrom}`, `{pos+1}`, `{strand}`, `{motif}`,
+  `{ref}`, `{base}`, `{depth}`, `{a..n}`, `{a.0..n.3}`, indels) to a flat segment
+  emitter writing directly into a stack buffer with `fwrite`.
+- **Zero-allocation `frag_ovl_t` pool with 160 bp inline buffers.**  Eliminates
+  per-fragment `malloc`/`free` churn for overlapping Illumina read pairs in
+  `read-walk`.
+
 ## [0.3.6] - 2026-12-28
 
 ### Performance

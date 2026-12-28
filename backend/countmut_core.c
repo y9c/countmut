@@ -175,6 +175,9 @@ void bed_destroy(void *_h);
 #define SM_RING_MASK  (SM_RING_CAP - 1)
 #define SM_RING_WORDS (SM_RING_CAP / 64)
 
+/* Forward declaration for per-worker frag_ovl_t freelist */
+typedef struct frag_ovl_s frag_ovl_t;
+
 /* per-worker reusable state */
 typedef struct {
     khash_t(qn) *kh;
@@ -182,6 +185,7 @@ typedef struct {
     site_t *rw_ring;      /* lazy 384 KB ring buffer for read-walk */
     int8_t *span_slots;   /* lazy per-CIGAR-op -e batch buffer */
     int span_cap;
+    frag_ovl_t *fovl_pool;/* per-worker freelist of frag_ovl_t (0 malloc/free per pair) */
     char *motif_buf;      /* reference-forward motif window (per-site) */
     char *motif_rc_buf;   /* reverse-complemented copy for the minus-strand row */
     char *chr_seq; int chr_len, last_tid;
@@ -203,6 +207,7 @@ static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
     w->rw_ring = NULL;
     w->span_slots = NULL;
     w->span_cap = 0;
+    w->fovl_pool = NULL;
     w->motif_buf = (char *)malloc(2 * pad + 2);
     w->motif_rc_buf = (char *)malloc(2 * pad + 2);
     w->chr_seq = NULL; w->chr_len = 0; w->last_tid = -1;
@@ -220,6 +225,8 @@ static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
     w->pexc = kh_init(pex);
 }
 
+static void frag_ovl_pool_destroy(frag_ovl_t *head);
+
 static void worker_free(worker_t *w) {
     if (w->sel) free(w->sel);
     if (w->mapq_a) free(w->mapq_a);
@@ -229,6 +236,7 @@ static void worker_free(worker_t *w) {
     if (w->s_a) free(w->s_a);
     if (w->rw_ring) free(w->rw_ring);
     if (w->span_slots) free(w->span_slots);
+    frag_ovl_pool_destroy(w->fovl_pool);
     if (w->motif_buf) free(w->motif_buf);
     if (w->motif_rc_buf) free(w->motif_rc_buf);
     if (w->chr_seq) free(w->chr_seq);
@@ -1061,29 +1069,73 @@ static rw_w *rw_add_base(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, int 
  * on reference [pos2, pos1+qlen), length L = 2*qlen - isize.  Both mates map
  * their overlap bases to the same L reference positions, so a per-offset
  * comparison picks the (mapq,read1,qual) winner exactly like the posq path. */
-typedef struct {
+#define FOVL_INL 160
+struct frag_ovl_s {
     int seen;              /* bitmask: 1=read1 seen, 2=read2 seen */
     int n_read;            /* reads seen with this qname (detect >2 duplicates) */
-    int L;                 /* overlap length on reference */
+    int L, cap;            /* overlap length and buffer capacity */
     int64_t ref_start;     /* 0-based start of overlap on reference */
-    uint8_t *has[2];       /* has[0]=read1, has[1]=read2 */
-    rw_w *win[2];          /* winner candidate per offset per mate */
-} frag_ovl_t;
+    uint8_t *has[2];       /* points to has_inl[m] when cap <= FOVL_INL */
+    rw_w *win[2];          /* points to win_inl[m] when cap <= FOVL_INL */
+    uint8_t has_inl[2][FOVL_INL];
+    rw_w win_inl[2][FOVL_INL];
+    frag_ovl_t *next_free;
+};
 
-static frag_ovl_t *frag_ovl_new(int L, int64_t ref_start) {
-    frag_ovl_t *f = (frag_ovl_t *)calloc(1, sizeof(frag_ovl_t));
+static void frag_ovl_pool_destroy(frag_ovl_t *head) {
+    while (head) {
+        frag_ovl_t *nx = head->next_free;
+        for (int m = 0; m < 2; ++m) {
+            if (head->has[m] && head->has[m] != head->has_inl[m]) free(head->has[m]);
+            if (head->win[m] && head->win[m] != head->win_inl[m]) free(head->win[m]);
+        }
+        free(head);
+        head = nx;
+    }
+}
+
+static frag_ovl_t *frag_ovl_new(worker_t *w, int L, int64_t ref_start) {
     if (L < 1) L = 1;
-    f->L = L; f->ref_start = ref_start; f->seen = 0;
-    for (int m = 0; m < 2; ++m) {
-        f->has[m] = (uint8_t *)calloc((size_t)L, sizeof(uint8_t));
-        f->win[m] = (rw_w *)malloc((size_t)L * sizeof(rw_w));
+    frag_ovl_t *f;
+    if (w->fovl_pool) {
+        f = w->fovl_pool;
+        w->fovl_pool = f->next_free;
+        f->next_free = NULL;
+    } else {
+        f = (frag_ovl_t *)calloc(1, sizeof(frag_ovl_t));
+        f->cap = FOVL_INL;
+        for (int m = 0; m < 2; ++m) {
+            f->has[m] = f->has_inl[m];
+            f->win[m] = f->win_inl[m];
+        }
+    }
+    f->seen = 0; f->n_read = 0; f->L = L; f->ref_start = ref_start;
+    if (L > f->cap) {
+        for (int m = 0; m < 2; ++m) {
+            if (f->has[m] != f->has_inl[m]) { free(f->has[m]); free(f->win[m]); }
+            f->has[m] = (uint8_t *)calloc((size_t)L, sizeof(uint8_t));
+            f->win[m] = (rw_w *)malloc((size_t)L * sizeof(rw_w));
+        }
+        f->cap = L;
+    } else {
+        memset(f->has[0], 0, (size_t)L);
+        memset(f->has[1], 0, (size_t)L);
     }
     return f;
 }
-static void frag_ovl_free(frag_ovl_t *f) {
+static void frag_ovl_free(worker_t *w, frag_ovl_t *f) {
     if (!f) return;
-    for (int m = 0; m < 2; ++m) { free(f->has[m]); free(f->win[m]); }
-    free(f);
+    /* Release oversized heap buffers back to inline before pooling */
+    if (f->cap > FOVL_INL) {
+        for (int m = 0; m < 2; ++m) {
+            if (f->has[m] != f->has_inl[m]) { free(f->has[m]); free(f->win[m]); }
+            f->has[m] = f->has_inl[m];
+            f->win[m] = f->win_inl[m];
+        }
+        f->cap = FOVL_INL;
+    }
+    f->next_free = w->fovl_pool;
+    w->fovl_pool = f;
 }
 /* Ensure the buffer covers [ref_start, ref_start+L).  Expand and shift if the
  * second mate reports a slightly different interval (can happen with clipping). */
@@ -1094,16 +1146,27 @@ static void frag_ovl_ensure(frag_ovl_t *f, int L2, int64_t ref_start2) {
     int64_t new_end = end1 > end2 ? end1 : end2;
     int new_L = (int)(new_end - new_start);
     if (new_L <= f->L && new_start == f->ref_start) return;
-    for (int m = 0; m < 2; ++m) {
-        uint8_t *nh = (uint8_t *)calloc((size_t)new_L, sizeof(uint8_t));
-        rw_w *nw = (rw_w *)malloc((size_t)new_L * sizeof(rw_w));
-        if (f->has[m]) {
-            int off = (int)(f->ref_start - new_start);
+    int off = (int)(f->ref_start - new_start);
+    if (new_L <= f->cap) {
+        for (int m = 0; m < 2; ++m) {
+            if (off > 0) {
+                memmove(f->has[m] + off, f->has[m], (size_t)f->L * sizeof(uint8_t));
+                memmove(f->win[m] + off, f->win[m], (size_t)f->L * sizeof(rw_w));
+                memset(f->has[m], 0, (size_t)off);
+            }
+            if (off + f->L < new_L)
+                memset(f->has[m] + off + f->L, 0, (size_t)(new_L - (off + f->L)));
+        }
+    } else {
+        for (int m = 0; m < 2; ++m) {
+            uint8_t *nh = (uint8_t *)calloc((size_t)new_L, sizeof(uint8_t));
+            rw_w *nw = (rw_w *)malloc((size_t)new_L * sizeof(rw_w));
             memcpy(nh + off, f->has[m], (size_t)f->L * sizeof(uint8_t));
             memcpy(nw + off, f->win[m], (size_t)f->L * sizeof(rw_w));
-            free(f->has[m]); free(f->win[m]);
+            if (f->has[m] != f->has_inl[m]) { free(f->has[m]); free(f->win[m]); }
+            f->has[m] = nh; f->win[m] = nw;
         }
-        f->has[m] = nh; f->win[m] = nw;
+        f->cap = new_L;
     }
     f->L = new_L; f->ref_start = new_start;
 }
@@ -1213,7 +1276,7 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                     if (fo2->ref_start + fo2->L <= flush_lim) {
                         frag_ovl_flush(fo2, &sm, beg, end);
                         kh_del(fovl, fovl_h, k);
-                        frag_ovl_free(fo2);
+                        frag_ovl_free(w, fo2);
                     }
                 }
             }
@@ -1363,7 +1426,7 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                         int fnew;
                         fk = kh_put(fovl, fovl_h, qid, &fnew);
                         int L_ovl = (int)(ovl_hi - ovl_lo);
-                        fo = frag_ovl_new(L_ovl > 0 ? L_ovl : 1, ovl_lo);
+                        fo = frag_ovl_new(w, L_ovl > 0 ? L_ovl : 1, ovl_lo);
                         fo->n_read = 1;
                         kh_val(fovl_h, fk) = fo;
                     } else {
@@ -1376,7 +1439,7 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                 if (fo->n_read > 2 || (fo->seen & mate_bit)) {
                     wins = frag_ovl_promote(fo, qid, h, wins, &wins_cap, &wins_n);
                     kh_del(fovl, fovl_h, fk);
-                    frag_ovl_free(fo);
+                    frag_ovl_free(w, fo);
                     fo = NULL;
                     int r; kh_put(dupeset, dupe_qids, qid, &r);
                     ovl = -1;
@@ -1536,7 +1599,7 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
             if (use_fovl && fo->seen == 3) {
                 frag_ovl_flush(fo, &sm, beg, end);
                 kh_del(fovl, fovl_h, fk);
-                frag_ovl_free(fo);
+                frag_ovl_free(w, fo);
             }
         }
     }
@@ -1553,7 +1616,7 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
         if (!kh_exist(fovl_h, k)) continue;
         frag_ovl_t *fo = kh_val(fovl_h, k);
         frag_ovl_flush(fo, &sm, beg, end);
-        frag_ovl_free(fo);
+        frag_ovl_free(w, fo);
     }
     sm_flush_to(&sm, w, cfg, hdr, fp, tid, end, emit_plus, emit_minus);
 

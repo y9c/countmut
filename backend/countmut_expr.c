@@ -48,6 +48,7 @@ struct cm_expr {
     int read_reg, pile_reg;            /* luaL_ref of the read / pile tables */
     void *fast_read;                   /* compiled C -e evaluator (NULL = use Lua) */
     void *fast_pile;                   /* compiled C -p evaluator (NULL = use Lua) */
+    void *fast_out;                    /* compiled C -o formatter (NULL = use Lua) */
     unsigned int pile_mask;            /* lazy field bitmask for pile_set_all() */
 };
 
@@ -82,38 +83,45 @@ enum {
  * ========================================================================== */
 /* Fast value on bytecode VM stack: 16 bytes (fits in 2 registers), zero
  * string copies on push/pop and no 64-byte string length cap. */
-typedef enum { FV_NUM = 0, FV_STR = 1, FV_BOOL = 2 } fv_type;
+typedef enum { FV_NUM = 0, FV_STR = 1, FV_BOOL = 2, FV_NIL = 3 } fv_type;
 typedef struct {
     double num;
     const char *str;
     uint8_t t;
 } fv;
 
-typedef enum { FN_CONST, FN_FIELD, FN_CMP, FN_BINOP, FN_AND, FN_OR, FN_NOT } fn_type;
+static inline int fv_truthy(fv v) {
+    return v.t != FV_NIL && !(v.t == FV_BOOL && v.num == 0.0);
+}
+
+typedef enum { FN_CONST, FN_FIELD, FN_TAG, FN_EXISTS, FN_CMP, FN_BINOP, FN_AND, FN_OR, FN_NOT } fn_type;
 typedef struct fnode {
     fn_type type;
     fv val;              /* FN_CONST (str points to owned sval when FV_STR) */
     char *sval;          /* owned string literal for FN_CONST */
     int field;           /* FN_FIELD */
+    char tag2[3];        /* FN_TAG / FN_EXISTS */
     int op;              /* FN_CMP: 0..5; FN_BINOP: BC_ADD/BC_SUB/BC_BAND/BC_BOR */
     struct fnode *l, *r;
 } fnode;
 
 /* Flat bytecode (stack machine) backend: the AST is compiled once to a
- * linear instruction stream, so per-base / per-site evaluation is a tight
- * switch loop with no recursion or per-node function calls. */
+ * linear instruction stream with short-circuit jumps (exact Lua `and`/`or`
+ * value-returning semantics, supporting 0..3 routers and hoisted aux tags). */
 typedef struct { uint8_t op; int32_t a; } bc_instr;
+#define FE_MAX_TAGS 16
 typedef struct {
     bc_instr *ins; int n_ins, cap;
     double *nums; int n_nums, num_cap;
     char **strs; int n_strs, str_cap;
+    char tags[FE_MAX_TAGS][3]; int n_tags;
 } fast_expr;
 
 enum {
-    BC_PUSH_NUM, BC_PUSH_STR, BC_PUSH_FIELD,
+    BC_PUSH_NUM, BC_PUSH_STR, BC_PUSH_FIELD, BC_PUSH_TAG, BC_PUSH_EXISTS,
     BC_CMP_EQ, BC_CMP_NE, BC_CMP_GT, BC_CMP_LT, BC_CMP_GE, BC_CMP_LE,
     BC_ADD, BC_SUB, BC_BAND, BC_BOR,
-    BC_AND, BC_OR, BC_NOT
+    BC_JZ_KEEP, BC_JNZ_KEEP, BC_NOT
 };
 
 enum {
@@ -282,25 +290,61 @@ static int bc_add_str(fast_expr *p, const char *s) {
     }
     p->strs[p->n_strs] = strdup(s); return p->n_strs++;
 }
-static void bc_compile(fast_expr *p, const fnode *n) {
+static int bc_add_tag(fast_expr *p, const char *t2) {
+    for (int i = 0; i < p->n_tags; ++i)
+        if (p->tags[i][0] == t2[0] && p->tags[i][1] == t2[1]) return i;
+    if (p->n_tags >= FE_MAX_TAGS) return -1;
+    int idx = p->n_tags++;
+    p->tags[idx][0] = t2[0]; p->tags[idx][1] = t2[1]; p->tags[idx][2] = 0;
+    return idx;
+}
+static int bc_compile(fast_expr *p, const fnode *n) {
     switch (n->type) {
     case FN_CONST:
         if (n->val.t == FV_NUM) bc_emit(p, BC_PUSH_NUM, bc_add_num(p, n->val.num));
         else bc_emit(p, BC_PUSH_STR, bc_add_str(p, n->val.str));
-        break;
-    case FN_FIELD: bc_emit(p, BC_PUSH_FIELD, n->field); break;
-    case FN_CMP:
-        bc_compile(p, n->l); bc_compile(p, n->r);
-        bc_emit(p, (uint8_t)(BC_CMP_EQ + n->op), 0);
-        break;
-    case FN_BINOP:
-        bc_compile(p, n->l); bc_compile(p, n->r);
-        bc_emit(p, (uint8_t)n->op, 0);
-        break;
-    case FN_AND: bc_compile(p, n->l); bc_compile(p, n->r); bc_emit(p, BC_AND, 0); break;
-    case FN_OR:  bc_compile(p, n->l); bc_compile(p, n->r); bc_emit(p, BC_OR, 0); break;
-    case FN_NOT: bc_compile(p, n->l); bc_emit(p, BC_NOT, 0); break;
+        return 1;
+    case FN_FIELD: bc_emit(p, BC_PUSH_FIELD, n->field); return 1;
+    case FN_TAG: {
+        int tidx = bc_add_tag(p, n->tag2);
+        if (tidx < 0) return 0;
+        bc_emit(p, BC_PUSH_TAG, tidx); return 1;
     }
+    case FN_EXISTS: {
+        int tidx = bc_add_tag(p, n->tag2);
+        if (tidx < 0) return 0;
+        bc_emit(p, BC_PUSH_EXISTS, tidx); return 1;
+    }
+    case FN_CMP:
+        if (!bc_compile(p, n->l) || !bc_compile(p, n->r)) return 0;
+        bc_emit(p, (uint8_t)(BC_CMP_EQ + n->op), 0);
+        return 1;
+    case FN_BINOP:
+        if (!bc_compile(p, n->l) || !bc_compile(p, n->r)) return 0;
+        bc_emit(p, (uint8_t)n->op, 0);
+        return 1;
+    case FN_AND: {
+        if (!bc_compile(p, n->l)) return 0;
+        int jpos = p->n_ins;
+        bc_emit(p, BC_JZ_KEEP, 0);
+        if (!bc_compile(p, n->r)) return 0;
+        p->ins[jpos].a = p->n_ins;
+        return 1;
+    }
+    case FN_OR: {
+        if (!bc_compile(p, n->l)) return 0;
+        int jpos = p->n_ins;
+        bc_emit(p, BC_JNZ_KEEP, 0);
+        if (!bc_compile(p, n->r)) return 0;
+        p->ins[jpos].a = p->n_ins;
+        return 1;
+    }
+    case FN_NOT:
+        if (!bc_compile(p, n->l)) return 0;
+        bc_emit(p, BC_NOT, 0);
+        return 1;
+    }
+    return 0;
 }
 
 /* recursive-descent parser parameterized by field lookup */
@@ -359,9 +403,7 @@ static fnode *fparse_cmp(const char **p, ffield_fn fn) {
     else if (**p == '<') { op = 3; *p += 1; }
     if (op < 0) {
         *p = save;
-        if (l->type == FN_CMP || l->type == FN_AND || l->type == FN_OR || l->type == FN_NOT)
-            return l;
-        fnode_free(l); return NULL;   /* bare scalar without comparison -> unsupported */
+        return l;
     }
     fnode *r = fparse_bor(p, fn); if (!r) { fnode_free(l); return NULL; }
     fnode *n = fnew(FN_CMP); n->l = l; n->r = r; n->op = op; return n;
@@ -435,6 +477,23 @@ static fnode *fparse_term(const char **p, ffield_fn fn) {
         char name[64]; int len = 0;
         while (isalnum((unsigned char)**p) || **p == '_') { if (len < 63) name[len++] = **p; (*p)++; }
         name[len] = 0;
+        /* tag('XX') and exists('XX') for read-level fast bytecode */
+        if (fn == ffield_read && (!strcmp(name, "tag") || !strcmp(name, "exists"))) {
+            int is_ex = (name[0] == 'e');
+            fskip(p);
+            if (**p != '(') return NULL;
+            (*p)++; fskip(p);
+            if (**p != '\'' && **p != '"') return NULL;
+            char q = **p; (*p)++;
+            if (!(*p)[0] || !(*p)[1] || (*p)[2] != q) return NULL;
+            char t2[3] = { (*p)[0], (*p)[1], 0 };
+            *p += 3; fskip(p);
+            if (**p != ')') return NULL;
+            (*p)++;
+            fnode *n = fnew(is_ex ? FN_EXISTS : FN_TAG);
+            n->tag2[0] = t2[0]; n->tag2[1] = t2[1]; n->tag2[2] = 0;
+            return n;
+        }
         int f = fn(name);
         if (f >= 0) {
             fnode *n = fnew(FN_FIELD); n->field = f; return n;
@@ -463,7 +522,13 @@ static fast_expr *fast_expr_compile(const char *src, ffield_fn fn) {
     fskip(&p);
     if (*p != '\0' || fnode_max_depth(root) > 60) { fnode_free(root); return NULL; }
     fast_expr *e = (fast_expr *)calloc(1, sizeof(fast_expr));
-    bc_compile(e, root);
+    if (!bc_compile(e, root)) {
+        fnode_free(root);
+        free(e->ins); free(e->nums);
+        for (int i = 0; i < e->n_strs; ++i) free(e->strs[i]);
+        free(e->strs); free(e);
+        return NULL;
+    }
     fnode_free(root);
     return e;
 }
@@ -473,17 +538,57 @@ static void fast_expr_free(fast_expr *e) {
     for (int i = 0; i < e->n_strs; ++i) free(e->strs[i]);
     free(e->strs); free(e);
 }
+static inline void fe_load_tags(const fast_expr *p, const bam1_t *b,
+                                fv tag_vals[FE_MAX_TAGS], uint8_t tag_ex[FE_MAX_TAGS]) {
+    for (int t = 0; t < p->n_tags; ++t) {
+        uint8_t *aux = bam_aux_get(b, p->tags[t]);
+        if (!aux) {
+            tag_ex[t] = 0;
+            tag_vals[t].t = FV_NIL; tag_vals[t].num = 0; tag_vals[t].str = NULL;
+        } else {
+            tag_ex[t] = 1;
+            switch (*aux) {
+            case 'A': case 'a': tag_vals[t].t = FV_NUM; tag_vals[t].num = (double)bam_aux2A(aux); tag_vals[t].str = NULL; break;
+            case 'c': case 'C': case 's': case 'S': case 'i': case 'I':
+                tag_vals[t].t = FV_NUM; tag_vals[t].num = (double)bam_aux2i(aux); tag_vals[t].str = NULL; break;
+            case 'f': case 'F': case 'd': case 'D':
+                tag_vals[t].t = FV_NUM; tag_vals[t].num = (double)bam_aux2f(aux); tag_vals[t].str = NULL; break;
+            case 'Z': case 'z': case 'H': case 'h':
+                tag_vals[t].t = FV_STR; tag_vals[t].num = 0; tag_vals[t].str = (const char *)(aux + 1); break;
+            default:
+                tag_vals[t].t = FV_NIL; tag_vals[t].num = 0; tag_vals[t].str = NULL; break;
+            }
+        }
+    }
+}
+static inline int fe_result_to_slot(fv r) {
+    if (r.t == FV_NIL) return -1;
+    if (r.t == FV_BOOL) return (r.num != 0.0) ? 0 : -1;
+    if (r.t == FV_NUM) {
+        int n = (int)r.num;
+        return (n >= 0 && n < CM_CAT_MAX && (double)n == r.num) ? n : -1;
+    }
+    return -1;
+}
+/* Returns new sp, or -1 on runtime type error (e.g. comparing nil < 3). */
 static inline int fast_expr_run_bc(fv *stack, int sp, const bc_instr *in) {
     switch (in->op) {
-    case BC_CMP_EQ: case BC_CMP_NE: case BC_CMP_GT: case BC_CMP_LT:
-    case BC_CMP_GE: case BC_CMP_LE: {
+    case BC_CMP_EQ: case BC_CMP_NE: {
+        fv bv = stack[--sp], av = stack[--sp];
+        int eq = 0;
+        if (av.t == FV_NIL && bv.t == FV_NIL) eq = 1;
+        else if (av.t == FV_NUM && bv.t == FV_NUM) eq = (av.num == bv.num);
+        else if (av.t == FV_BOOL && bv.t == FV_BOOL) eq = ((av.num != 0.0) == (bv.num != 0.0));
+        else if (av.t == FV_STR && bv.t == FV_STR) eq = (av.str == bv.str || strcmp(av.str, bv.str) == 0);
+        stack[sp].t = FV_BOOL; stack[sp].num = (in->op == BC_CMP_EQ) ? eq : !eq; stack[sp].str = NULL; sp++;
+        break;
+    }
+    case BC_CMP_GT: case BC_CMP_LT: case BC_CMP_GE: case BC_CMP_LE: {
         fv bv = stack[--sp], av = stack[--sp];
         int res = 0;
         if (av.t == FV_NUM && bv.t == FV_NUM) {
             double x = av.num, y = bv.num;
             switch (in->op) {
-            case BC_CMP_EQ: res = (x == y); break;
-            case BC_CMP_NE: res = (x != y); break;
             case BC_CMP_GT: res = (x > y); break;
             case BC_CMP_LT: res = (x < y); break;
             case BC_CMP_GE: res = (x >= y); break;
@@ -492,31 +597,33 @@ static inline int fast_expr_run_bc(fv *stack, int sp, const bc_instr *in) {
         } else if (av.t == FV_STR && bv.t == FV_STR) {
             int c = (av.str == bv.str) ? 0 : strcmp(av.str, bv.str);
             switch (in->op) {
-            case BC_CMP_EQ: res = (c == 0); break;
-            case BC_CMP_NE: res = (c != 0); break;
             case BC_CMP_GT: res = (c > 0); break;
             case BC_CMP_LT: res = (c < 0); break;
             case BC_CMP_GE: res = (c >= 0); break;
             case BC_CMP_LE: res = (c <= 0); break;
             }
+        } else {
+            return -1; /* runtime error (e.g. comparing nil <= 1) -> drop */
         }
         stack[sp].t = FV_BOOL; stack[sp].num = res; stack[sp].str = NULL; sp++;
         break;
     }
-    case BC_ADD: { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_NUM; stack[sp].num = av.num + bv.num; sp++; break; }
-    case BC_SUB: { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_NUM; stack[sp].num = av.num - bv.num; sp++; break; }
-    case BC_BAND: { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_NUM; stack[sp].num = (double)((int64_t)av.num & (int64_t)bv.num); sp++; break; }
-    case BC_BOR:  { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_NUM; stack[sp].num = (double)((int64_t)av.num | (int64_t)bv.num); sp++; break; }
-    case BC_AND: { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_BOOL;
-        stack[sp].num = (av.t == FV_BOOL && av.num != 0.0) && (bv.t == FV_BOOL && bv.num != 0.0); sp++; break; }
-    case BC_OR: { fv bv = stack[--sp], av = stack[--sp]; stack[sp].t = FV_BOOL;
-        stack[sp].num = (av.t == FV_BOOL && av.num != 0.0) || (bv.t == FV_BOOL && bv.num != 0.0); sp++; break; }
+    case BC_ADD: { fv bv = stack[--sp], av = stack[--sp]; if (av.t != FV_NUM || bv.t != FV_NUM) return -1;
+        stack[sp].t = FV_NUM; stack[sp].num = av.num + bv.num; sp++; break; }
+    case BC_SUB: { fv bv = stack[--sp], av = stack[--sp]; if (av.t != FV_NUM || bv.t != FV_NUM) return -1;
+        stack[sp].t = FV_NUM; stack[sp].num = av.num - bv.num; sp++; break; }
+    case BC_BAND: { fv bv = stack[--sp], av = stack[--sp]; if (av.t != FV_NUM || bv.t != FV_NUM) return -1;
+        stack[sp].t = FV_NUM; stack[sp].num = (double)((int64_t)av.num & (int64_t)bv.num); sp++; break; }
+    case BC_BOR:  { fv bv = stack[--sp], av = stack[--sp]; if (av.t != FV_NUM || bv.t != FV_NUM) return -1;
+        stack[sp].t = FV_NUM; stack[sp].num = (double)((int64_t)av.num | (int64_t)bv.num); sp++; break; }
     case BC_NOT: { fv av = stack[--sp]; stack[sp].t = FV_BOOL;
-        stack[sp].num = !(av.t == FV_BOOL && av.num != 0.0); sp++; break; }
+        stack[sp].num = !fv_truthy(av); sp++; break; }
     }
     return sp;
 }
 static int fast_expr_eval(const fast_expr *p, const bam1_t *b, int qpos, int strand_sign, char ref_base, int lq) {
+    fv tag_vals[FE_MAX_TAGS]; uint8_t tag_ex[FE_MAX_TAGS];
+    if (p->n_tags > 0) fe_load_tags(p, b, tag_vals, tag_ex);
     fv stack[64]; int sp = 0;
     const int n_ins = p->n_ins;
     const bc_instr *ins = p->ins;
@@ -526,11 +633,23 @@ static int fast_expr_eval(const fast_expr *p, const bam1_t *b, int qpos, int str
         case BC_PUSH_NUM: stack[sp].t = FV_NUM; stack[sp].num = p->nums[in->a]; sp++; break;
         case BC_PUSH_STR: stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; break;
         case BC_PUSH_FIELD: stack[sp++] = feval_field(in->a, b, qpos, strand_sign, ref_base, lq); break;
-        default: sp = fast_expr_run_bc(stack, sp, in); break;
+        case BC_PUSH_TAG: stack[sp++] = tag_vals[in->a]; break;
+        case BC_PUSH_EXISTS: stack[sp].t = FV_BOOL; stack[sp].num = tag_ex[in->a]; stack[sp].str = NULL; sp++; break;
+        case BC_JZ_KEEP:
+            if (!fv_truthy(stack[sp - 1])) i = in->a - 1;
+            else sp--;
+            break;
+        case BC_JNZ_KEEP:
+            if (fv_truthy(stack[sp - 1])) i = in->a - 1;
+            else sp--;
+            break;
+        default:
+            sp = fast_expr_run_bc(stack, sp, in);
+            if (sp < 0) return -1;
+            break;
         }
     }
-    fv r = stack[sp - 1];
-    return (r.t == FV_BOOL && r.num != 0.0) ? 0 : -1;   /* slot 0 = keep, -1 = drop */
+    return fe_result_to_slot(stack[sp - 1]);
 }
 static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, char ref_ch,
                           char base_ch, const char *motif, const int cnt[5],
@@ -540,15 +659,28 @@ static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, ch
     const bc_instr *ins_arr = p->ins;
     for (int i = 0; i < n_ins; ++i) {
         const bc_instr *in = &ins_arr[i];
-        if (in->op == BC_PUSH_NUM) { stack[sp].t = FV_NUM; stack[sp].num = p->nums[in->a]; sp++; }
-        else if (in->op == BC_PUSH_STR) { stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; }
-        else if (in->op == BC_PUSH_FIELD) {
+        switch (in->op) {
+        case BC_PUSH_NUM: stack[sp].t = FV_NUM; stack[sp].num = p->nums[in->a]; sp++; break;
+        case BC_PUSH_STR: stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; break;
+        case BC_PUSH_FIELD:
             stack[sp++] = feval_pile_field(in->a, chrom, pos, ref_ch, base_ch, motif,
                                            cnt, depth, ins, del, rs, fl, strand_s);
-        } else sp = fast_expr_run_bc(stack, sp, in);
+            break;
+        case BC_JZ_KEEP:
+            if (!fv_truthy(stack[sp - 1])) i = in->a - 1;
+            else sp--;
+            break;
+        case BC_JNZ_KEEP:
+            if (fv_truthy(stack[sp - 1])) i = in->a - 1;
+            else sp--;
+            break;
+        default:
+            sp = fast_expr_run_bc(stack, sp, in);
+            if (sp < 0) return 0;
+            break;
+        }
     }
-    fv r = stack[sp - 1];
-    return (r.t == FV_BOOL && r.num != 0.0) ? 1 : 0;
+    return fv_truthy(stack[sp - 1]) ? 1 : 0;
 }
 
 /* ---- aux tag values (bam_aux_get returns [type][payload...]) ---- */
@@ -1171,6 +1303,171 @@ static char *build_output_chunk(const char *tpl) {
     return out;
 }
 
+/* ============================================================================
+ * Fast -o output-row template formatter: compiles simple templates (literal
+ * text + {chrom}/{pos+1}/{strand}/{motif}/{ref}/{base}/{depth}/{a..n}/{a.0..n.3}/
+ * {ins}/{del}/{ref_skip}/{fail}) to a flat segment array and emits directly
+ * into a stack buffer with fwrite (zero Lua VM calls per emitted site).
+ * ========================================================================== */
+enum {
+    FO_LIT = 0, FO_CHROM, FO_POS0, FO_POS1, FO_STRAND, FO_MOTIF, FO_REF,
+    FO_BASE, FO_DEPTH, FO_INS, FO_DEL, FO_RS, FO_FAIL,
+    FO_TOT_BASE,  /* param = 0..4 (a..n) */
+    FO_CAT_BASE   /* param = (cat << 3) | base */
+};
+typedef struct { uint8_t kind; uint8_t param; char *lit; size_t lit_len; } fo_seg;
+typedef struct { fo_seg *segs; int n, cap; } fast_out;
+
+static void fast_out_free(fast_out *fo) {
+    if (!fo) return;
+    for (int i = 0; i < fo->n; ++i) free(fo->segs[i].lit);
+    free(fo->segs); free(fo);
+}
+static void fo_push(fast_out *fo, uint8_t kind, uint8_t param, const char *lit, size_t len) {
+    if (fo->n == fo->cap) {
+        fo->cap = fo->cap ? fo->cap * 2 : 16;
+        fo->segs = (fo_seg *)realloc(fo->segs, (size_t)fo->cap * sizeof(fo_seg));
+    }
+    fo_seg *s = &fo->segs[fo->n++];
+    s->kind = kind; s->param = param;
+    if (lit) { s->lit = (char *)malloc(len + 1); memcpy(s->lit, lit, len); s->lit[len] = 0; s->lit_len = len; }
+    else { s->lit = NULL; s->lit_len = 0; }
+}
+static int fo_parse_cell(const char *s, size_t len, uint8_t *kind, uint8_t *param) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len == 0 || len > 31) return 0;
+    char buf[32]; memcpy(buf, s, len); buf[len] = 0;
+    *param = 0;
+    if (!strcmp(buf, "chrom")) { *kind = FO_CHROM; return 1; }
+    if (!strcmp(buf, "pos") || !strcmp(buf, "POS")) { *kind = FO_POS0; return 1; }
+    if (!strcmp(buf, "pos+1") || !strcmp(buf, "pos + 1") || !strcmp(buf, "POS+1") || !strcmp(buf, "POS + 1")) { *kind = FO_POS1; return 1; }
+    if (!strcmp(buf, "strand")) { *kind = FO_STRAND; return 1; }
+    if (!strcmp(buf, "motif")) { *kind = FO_MOTIF; return 1; }
+    if (!strcmp(buf, "ref") || !strcmp(buf, "REF") || !strcmp(buf, "ref_base")) { *kind = FO_REF; return 1; }
+    if (!strcmp(buf, "base") || !strcmp(buf, "BASE")) { *kind = FO_BASE; return 1; }
+    if (!strcmp(buf, "depth") || !strcmp(buf, "DEPTH")) { *kind = FO_DEPTH; return 1; }
+    if (!strcmp(buf, "ins")) { *kind = FO_INS; return 1; }
+    if (!strcmp(buf, "del")) { *kind = FO_DEL; return 1; }
+    if (!strcmp(buf, "ref_skip")) { *kind = FO_RS; return 1; }
+    if (!strcmp(buf, "fail")) { *kind = FO_FAIL; return 1; }
+    if (len == 1) {
+        char c = (char)tolower((unsigned char)buf[0]);
+        int bi = (c=='a')?0:(c=='c')?1:(c=='g')?2:(c=='t')?3:(c=='n')?4:-1;
+        if (bi >= 0) { *kind = FO_TOT_BASE; *param = (uint8_t)bi; return 1; }
+    }
+    if ((len == 3 && buf[1] == '.' && buf[2] >= '0' && buf[2] <= '3')
+        || (len == 2 && buf[1] >= '0' && buf[1] <= '3')) {
+        char c = (char)tolower((unsigned char)buf[0]);
+        int bi = (c=='a')?0:(c=='c')?1:(c=='g')?2:(c=='t')?3:(c=='n')?4:-1;
+        int ci = (len == 3) ? (buf[2] - '0') : (buf[1] - '0');
+        if (bi >= 0) { *kind = FO_CAT_BASE; *param = (uint8_t)((ci << 3) | bi); return 1; }
+    }
+    return 0;
+}
+static fast_out *fast_out_compile(const char *tpl) {
+    if (!tpl || !*tpl) return NULL;
+    size_t n = strlen(tpl);
+    fast_out *fo = (fast_out *)calloc(1, sizeof(fast_out));
+    char *lbuf = (char *)malloc(n + 4);
+    size_t llen = 0, i = 0;
+    while (i < n) {
+        if (tpl[i] == '{') {
+            if (i + 1 < n && tpl[i + 1] == '{') { lbuf[llen++] = '{'; i += 2; continue; }
+            if (llen > 0) { fo_push(fo, FO_LIT, 0, lbuf, llen); llen = 0; }
+            size_t e = i + 1;
+            while (e < n && tpl[e] != '}') e++;
+            if (e >= n) { free(lbuf); fast_out_free(fo); return NULL; }
+            uint8_t kind = 0, param = 0;
+            if (!fo_parse_cell(tpl + i + 1, e - i - 1, &kind, &param)) {
+                free(lbuf); fast_out_free(fo); return NULL;
+            }
+            fo_push(fo, kind, param, NULL, 0);
+            i = e + 1;
+        } else if (tpl[i] == '}' && i + 1 < n && tpl[i + 1] == '}') {
+            lbuf[llen++] = '}'; i += 2;
+        } else if (tpl[i] == '\\' && i + 1 < n) {
+            if (tpl[i + 1] == 't') { lbuf[llen++] = '\t'; i += 2; }
+            else if (tpl[i + 1] == 'n') { lbuf[llen++] = '\n'; i += 2; }
+            else if (tpl[i + 1] == '\\') { lbuf[llen++] = '\\'; i += 2; }
+            else { free(lbuf); fast_out_free(fo); return NULL; }
+        } else {
+            lbuf[llen++] = tpl[i++];
+        }
+    }
+    if (llen > 0) fo_push(fo, FO_LIT, 0, lbuf, llen);
+    free(lbuf);
+    return fo;
+}
+static inline char *fo_put_i64(char *p, int64_t v) {
+    if (v < 0) { *p++ = '-'; v = -v; }
+    uint64_t u = (uint64_t)v;
+    if (u < 10) { *p++ = (char)('0' + u); return p; }
+    char tmp[24]; int n = 0;
+    while (u) { tmp[n++] = (char)('0' + (u % 10)); u /= 10; }
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+static int fast_out_emit(const fast_out *fo, const char *chrom, int64_t pos, char ref_ch,
+                         const char *motif, const int cnt[CM_CAT_MAX][5],
+                         int ins, int del, int rs, int fl, int strand_s, FILE *fp) {
+    int tot[5] = {0}, depth = 0, tot_done = 0;
+    char buf[1024];
+    char *p = buf, *end = buf + sizeof(buf) - 64;
+    for (int i = 0; i < fo->n; ++i) {
+        const fo_seg *s = &fo->segs[i];
+        if (p >= end) { fwrite(buf, 1, (size_t)(p - buf), fp); p = buf; }
+        switch (s->kind) {
+        case FO_LIT:
+            if (s->lit_len < (size_t)(end - p)) { memcpy(p, s->lit, s->lit_len); p += s->lit_len; }
+            else { fwrite(buf, 1, (size_t)(p - buf), fp); p = buf; fwrite(s->lit, 1, s->lit_len, fp); }
+            break;
+        case FO_CHROM: {
+            const char *c = chrom ? chrom : ""; size_t cl = strlen(c);
+            if (cl < (size_t)(end - p)) { memcpy(p, c, cl); p += cl; }
+            else { fwrite(buf, 1, (size_t)(p - buf), fp); p = buf; fwrite(c, 1, cl, fp); }
+            break;
+        }
+        case FO_POS0: p = fo_put_i64(p, pos); break;
+        case FO_POS1: p = fo_put_i64(p, pos + 1); break;
+        case FO_STRAND: if (strand_s == 0 || strand_s == 1) *p++ = strand_s ? '-' : '+'; break;
+        case FO_MOTIF: {
+            const char *m = motif ? motif : ""; size_t ml = strlen(m);
+            if (ml < (size_t)(end - p)) { memcpy(p, m, ml); p += ml; }
+            else { fwrite(buf, 1, (size_t)(p - buf), fp); p = buf; fwrite(m, 1, ml, fp); }
+            break;
+        }
+        case FO_REF: *p++ = ref_ch ? ref_ch : 'N'; break;
+        case FO_BASE: {
+            char bch = (strand_s == 0) ? (ref_ch ? ref_ch : 'N')
+                     : (strand_s == 1) ? ((ref_ch=='A')?'T':(ref_ch=='T')?'A':(ref_ch=='C')?'G':(ref_ch=='G')?'C':'N')
+                     : ((ref_ch=='A'||ref_ch=='T')?'A':(ref_ch?ref_ch:'N'));
+            *p++ = bch; break;
+        }
+        case FO_DEPTH:
+        case FO_TOT_BASE:
+            if (!tot_done) {
+                for (int c = 0; c < CM_CAT_MAX; ++c)
+                    for (int b = 0; b < 5; ++b) tot[b] += cnt[c][b];
+                depth = tot[0] + tot[1] + tot[2] + tot[3] + tot[4];
+                tot_done = 1;
+            }
+            p = fo_put_i64(p, s->kind == FO_DEPTH ? depth : tot[s->param]);
+            break;
+        case FO_CAT_BASE:
+            p = fo_put_i64(p, cnt[s->param >> 3][s->param & 7]);
+            break;
+        case FO_INS: p = fo_put_i64(p, ins); break;
+        case FO_DEL: p = fo_put_i64(p, del); break;
+        case FO_RS:  p = fo_put_i64(p, rs); break;
+        case FO_FAIL: p = fo_put_i64(p, fl); break;
+        }
+    }
+    *p++ = '\n';
+    fwrite(buf, 1, (size_t)(p - buf), fp);
+    return 1;
+}
+
 static int compile_output(lua_State *L, const char *tpl) {
     char *src = build_output_chunk(tpl);
     if (src == NULL) return LUA_NOREF;
@@ -1266,6 +1563,7 @@ cm_expr *cm_expr_new(const char *read_expr, const char *pile_expr,
     if (output_tpl && output_tpl[0]) {
         x->output_ref = compile_output(L, output_tpl);
         if (strstr(output_tpl, "pile.") != NULL) x->need_pile_tbl = 1;
+        x->fast_out = fast_out_compile(output_tpl);
     }
     x->pile_mask = scan_pile_mask(pile_expr) | scan_pile_mask(output_tpl);
     if (x->need_pile_tbl) x->pile_mask = PM_ALL;
@@ -1300,6 +1598,7 @@ void cm_expr_free(cm_expr *x) {
     if (x == NULL) return;
     fast_expr_free((fast_expr *)x->fast_read);
     fast_expr_free((fast_expr *)x->fast_pile);
+    fast_out_free((fast_out *)x->fast_out);
     if (x->L) lua_close(x->L);
     free(x);
 }
@@ -1498,6 +1797,8 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
         const double d_rev = (double)rev;
         const double d_ncig = (double)b->core.n_cigar;
         const double d_strand = (double)strand_sign;
+        fv tag_vals[FE_MAX_TAGS]; uint8_t tag_ex[FE_MAX_TAGS];
+        if (p->n_tags > 0) fe_load_tags(p, b, tag_vals, tag_ex);
         fv stack[64];
         for (int k = 0; k < len; ++k) {
             const int qpos = qpos0 + k;
@@ -1508,6 +1809,8 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
                 switch (in->op) {
                 case BC_PUSH_NUM: stack[sp].t = FV_NUM; stack[sp].num = p->nums[in->a]; sp++; break;
                 case BC_PUSH_STR: stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; break;
+                case BC_PUSH_TAG: stack[sp++] = tag_vals[in->a]; break;
+                case BC_PUSH_EXISTS: stack[sp].t = FV_BOOL; stack[sp].num = tag_ex[in->a]; stack[sp].str = NULL; sp++; break;
                 case BC_PUSH_FIELD: {
                     fv v = { 0.0, NULL, FV_NUM };
                     switch (in->a) {
@@ -1531,11 +1834,24 @@ void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
                     stack[sp++] = v;
                     break;
                 }
-                default: sp = fast_expr_run_bc(stack, sp, in); break;
+                case BC_JZ_KEEP:
+                    if (!fv_truthy(stack[sp - 1])) i = in->a - 1;
+                    else sp--;
+                    break;
+                case BC_JNZ_KEEP:
+                    if (fv_truthy(stack[sp - 1])) i = in->a - 1;
+                    else sp--;
+                    break;
+                default:
+                    sp = fast_expr_run_bc(stack, sp, in);
+                    if (sp < 0) goto span_drop;
+                    break;
                 }
             }
-            fv r = stack[sp - 1];
-            out_slots[k] = (r.t == FV_BOOL && r.num != 0.0) ? 0 : -1;
+            out_slots[k] = (int8_t)fe_result_to_slot(stack[sp - 1]);
+            continue;
+        span_drop:
+            out_slots[k] = -1;
         }
         return;
     }
@@ -1679,6 +1995,10 @@ int cm_expr_output(cm_expr *x, const char *chrom, int64_t pos, char ref_ch,
                    int ins, int del, int rs, int fl,
                    int refi, int muti, int strand_s, FILE *fp) {
     if (x == NULL || x->output_ref == LUA_NOREF) return 0;
+    if (x->fast_out) {
+        return fast_out_emit((const fast_out *)x->fast_out, chrom, pos, ref_ch,
+                             motif, cnt, ins, del, rs, fl, strand_s, fp);
+    }
     lua_State *L = x->L;
     pile_set_all(L, x, chrom, pos, ref_ch, motif, cnt, ins, del, rs, fl,
                  refi, muti, strand_s);
