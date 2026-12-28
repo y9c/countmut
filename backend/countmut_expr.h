@@ -37,6 +37,10 @@ int cm_expr_has_read(const cm_expr *x);
 int cm_expr_read_constant(const cm_expr *x);
 /* True if a site-level (-p) filter is configured and compiled. */
 int cm_expr_has_pile(const cm_expr *x);
+/* True if -p is guaranteed to reject any site with zero base/indel counts
+ * (independent of ref_skip/pos/ref/motif), allowing lossless skipping of
+ * pure-intron positions in read-walk. */
+int cm_expr_pile_rejects_empty_bases(const cm_expr *x);
 /* True if an output-row template (-o) is configured and compiled. */
 int cm_expr_has_output(const cm_expr *x);
 

@@ -14,6 +14,7 @@ Example:
     countmut_monitor.py --interval 0.2 -- \
         countmut_core --bam big.bam --fa ref.fa --mode mutation --threads 8
 """
+
 from __future__ import annotations
 
 import argparse
@@ -61,15 +62,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--interval", type=float, default=0.2, help="sampling interval (s)")
     ap.add_argument("--top", type=int, default=60, help="max timeline samples printed")
-    ap.add_argument("--no-pass", action="store_true", help="do not forward child stderr")
+    ap.add_argument(
+        "--no-pass", action="store_true", help="do not forward child stderr"
+    )
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
     if not cmd:
         ap.error("no command to run (use `-- CMD ...`)")
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                            stderr=None if args.no_pass else subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=None if args.no_pass else subprocess.PIPE,
+        text=True,
+    )
     if not args.no_pass:
         threading.Thread(target=_forward, args=(proc.stderr,), daemon=True).start()
 
@@ -97,7 +104,12 @@ def main() -> None:
         n = min(len(samples), args.top)
         step = max(1, len(samples) // n)
         sys.stderr.write("[monitor] timeline (s:MB)  ")
-        sys.stderr.write(" ".join(f"{samples[i][0]:.0f}:{samples[i][1]}" for i in range(0, len(samples), step)))
+        sys.stderr.write(
+            " ".join(
+                f"{samples[i][0]:.0f}:{samples[i][1]}"
+                for i in range(0, len(samples), step)
+            )
+        )
         sys.stderr.write("\n")
     sys.exit(proc.returncode or 0)
 

@@ -132,7 +132,8 @@ enum {
 enum {
     FP_POS, FP_REF, FP_BASE, FP_DEPTH, FP_CHROM,
     FP_A, FP_C, FP_G, FP_T, FP_N,
-    FP_INS, FP_DEL, FP_RS, FP_FAIL, FP_MOTIF, FP_STRAND, FP_STRAND_CODE
+    FP_INS, FP_DEL, FP_RS, FP_FAIL, FP_MOTIF, FP_STRAND, FP_STRAND_CODE,
+    FP_CAT0 /* FP_CAT0 + ci * 5 + bi for ci in 0..CM_CAT_MAX-1, bi in 0..4 */
 };
 
 static const char *const FBASE_STR[16] = {
@@ -203,6 +204,11 @@ static int ffield_pile(const char *name) {
     if (!strcmp(name, "motif")) return FP_MOTIF;
     if (!strcmp(name, "strand")) return FP_STRAND;
     if (!strcmp(name, "strand_code")) return FP_STRAND_CODE;
+    if (name[0] && name[1] >= '0' && name[1] < '0' + CM_CAT_MAX && name[2] == '\0') {
+        char c = (char)tolower((unsigned char)name[0]);
+        int bi = (c=='a')?0:(c=='c')?1:(c=='g')?2:(c=='t')?3:(c=='n')?4:-1;
+        if (bi >= 0) return FP_CAT0 + (name[1] - '0') * 5 + bi;
+    }
     return -1;
 }
 
@@ -240,8 +246,15 @@ static inline fv feval_field(int field, const bam1_t *b, int qpos, int strand_si
 
 static inline fv feval_pile_field(int field, const char *chrom, int64_t pos, char ref_ch,
                                   char base_ch, const char *motif, const int cnt[5],
+                                  const int (*cat_cnt)[5],
                                   int depth, int ins, int del, int rs, int fl, int strand_s) {
     fv v = { 0.0, NULL, FV_NUM };
+    if (field >= FP_CAT0) {
+        int idx = field - FP_CAT0;
+        int ci = idx / 5, bi = idx % 5;
+        v.num = (cat_cnt && ci < CM_CAT_MAX && bi < 5) ? cat_cnt[ci][bi] : 0;
+        return v;
+    }
     switch (field) {
     case FP_POS:    v.num = (double)pos; break;
     case FP_REF:    v.t = FV_STR; v.str = fchar_s(ref_ch); break;
@@ -477,6 +490,12 @@ static fnode *fparse_term(const char **p, ffield_fn fn) {
         char name[64]; int len = 0;
         while (isalnum((unsigned char)**p) || **p == '_') { if (len < 63) name[len++] = **p; (*p)++; }
         name[len] = 0;
+        /* Rewrite a.0..n.3 -> a0..n3 in pile/output expressions */
+        if (fn == ffield_pile && len == 1 && (*p)[0] == '.'
+            && (*p)[1] >= '0' && (*p)[1] < '0' + CM_CAT_MAX
+            && !(isalnum((unsigned char)(*p)[2]) || (*p)[2] == '_')) {
+            name[1] = (*p)[1]; name[2] = 0; len = 2; *p += 2;
+        }
         /* tag('XX') and exists('XX') for read-level fast bytecode */
         if (fn == ffield_read && (!strcmp(name, "tag") || !strcmp(name, "exists"))) {
             int is_ex = (name[0] == 'e');
@@ -651,9 +670,10 @@ static int fast_expr_eval(const fast_expr *p, const bam1_t *b, int qpos, int str
     }
     return fe_result_to_slot(stack[sp - 1]);
 }
-static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, char ref_ch,
-                          char base_ch, const char *motif, const int cnt[5],
-                          int depth, int ins, int del, int rs, int fl, int strand_s) {
+static fv fast_pile_eval_val(const fast_expr *p, const char *chrom, int64_t pos, char ref_ch,
+                             char base_ch, const char *motif, const int cnt[5],
+                             const int (*cat_cnt)[5],
+                             int depth, int ins, int del, int rs, int fl, int strand_s) {
     fv stack[64]; int sp = 0;
     const int n_ins = p->n_ins;
     const bc_instr *ins_arr = p->ins;
@@ -664,7 +684,7 @@ static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, ch
         case BC_PUSH_STR: stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; break;
         case BC_PUSH_FIELD:
             stack[sp++] = feval_pile_field(in->a, chrom, pos, ref_ch, base_ch, motif,
-                                           cnt, depth, ins, del, rs, fl, strand_s);
+                                           cnt, cat_cnt, depth, ins, del, rs, fl, strand_s);
             break;
         case BC_JZ_KEEP:
             if (!fv_truthy(stack[sp - 1])) i = in->a - 1;
@@ -676,11 +696,18 @@ static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, ch
             break;
         default:
             sp = fast_expr_run_bc(stack, sp, in);
-            if (sp < 0) return 0;
+            if (sp < 0) { fv nilv = { 0.0, NULL, FV_NIL }; return nilv; }
             break;
         }
     }
-    return fv_truthy(stack[sp - 1]) ? 1 : 0;
+    return stack[sp - 1];
+}
+static int fast_pile_eval(const fast_expr *p, const char *chrom, int64_t pos, char ref_ch,
+                          char base_ch, const char *motif, const int cnt[5],
+                          int depth, int ins, int del, int rs, int fl, int strand_s) {
+    fv r = fast_pile_eval_val(p, chrom, pos, ref_ch, base_ch, motif,
+                              cnt, NULL, depth, ins, del, rs, fl, strand_s);
+    return fv_truthy(r) ? 1 : 0;
 }
 
 /* ---- aux tag values (bam_aux_get returns [type][payload...]) ---- */
@@ -1313,23 +1340,31 @@ enum {
     FO_LIT = 0, FO_CHROM, FO_POS0, FO_POS1, FO_STRAND, FO_MOTIF, FO_REF,
     FO_BASE, FO_DEPTH, FO_INS, FO_DEL, FO_RS, FO_FAIL,
     FO_TOT_BASE,  /* param = 0..4 (a..n) */
-    FO_CAT_BASE   /* param = (cat << 3) | base */
+    FO_CAT_BASE,  /* param = (cat << 3) | base */
+    FO_EXPR       /* compiled fast_expr over pile/category fields */
 };
-typedef struct { uint8_t kind; uint8_t param; char *lit; size_t lit_len; } fo_seg;
+typedef struct {
+    uint8_t kind; uint8_t param;
+    char *lit; size_t lit_len;
+    fast_expr *expr;
+} fo_seg;
 typedef struct { fo_seg *segs; int n, cap; } fast_out;
 
 static void fast_out_free(fast_out *fo) {
     if (!fo) return;
-    for (int i = 0; i < fo->n; ++i) free(fo->segs[i].lit);
+    for (int i = 0; i < fo->n; ++i) {
+        free(fo->segs[i].lit);
+        fast_expr_free(fo->segs[i].expr);
+    }
     free(fo->segs); free(fo);
 }
-static void fo_push(fast_out *fo, uint8_t kind, uint8_t param, const char *lit, size_t len) {
+static void fo_push(fast_out *fo, uint8_t kind, uint8_t param, const char *lit, size_t len, fast_expr *expr) {
     if (fo->n == fo->cap) {
         fo->cap = fo->cap ? fo->cap * 2 : 16;
         fo->segs = (fo_seg *)realloc(fo->segs, (size_t)fo->cap * sizeof(fo_seg));
     }
     fo_seg *s = &fo->segs[fo->n++];
-    s->kind = kind; s->param = param;
+    s->kind = kind; s->param = param; s->expr = expr;
     if (lit) { s->lit = (char *)malloc(len + 1); memcpy(s->lit, lit, len); s->lit[len] = 0; s->lit_len = len; }
     else { s->lit = NULL; s->lit_len = 0; }
 }
@@ -1374,15 +1409,28 @@ static fast_out *fast_out_compile(const char *tpl) {
     while (i < n) {
         if (tpl[i] == '{') {
             if (i + 1 < n && tpl[i + 1] == '{') { lbuf[llen++] = '{'; i += 2; continue; }
-            if (llen > 0) { fo_push(fo, FO_LIT, 0, lbuf, llen); llen = 0; }
+            if (llen > 0) { fo_push(fo, FO_LIT, 0, lbuf, llen, NULL); llen = 0; }
             size_t e = i + 1;
-            while (e < n && tpl[e] != '}') e++;
+            char q = 0;
+            while (e < n) {
+                char tc = tpl[e];
+                if (q) { if (tc == '\\' && e + 1 < n) { e += 2; continue; } if (tc == q) q = 0; }
+                else { if (tc == '\'' || tc == '"') q = tc; else if (tc == '}') break; }
+                e++;
+            }
             if (e >= n) { free(lbuf); fast_out_free(fo); return NULL; }
             uint8_t kind = 0, param = 0;
-            if (!fo_parse_cell(tpl + i + 1, e - i - 1, &kind, &param)) {
-                free(lbuf); fast_out_free(fo); return NULL;
+            size_t clen = e - i - 1;
+            if (fo_parse_cell(tpl + i + 1, clen, &kind, &param)) {
+                fo_push(fo, kind, param, NULL, 0, NULL);
+            } else {
+                char *cbuf = (char *)malloc(clen + 1);
+                memcpy(cbuf, tpl + i + 1, clen); cbuf[clen] = 0;
+                fast_expr *fe = fast_expr_compile(cbuf, ffield_pile);
+                free(cbuf);
+                if (!fe) { free(lbuf); fast_out_free(fo); return NULL; }
+                fo_push(fo, FO_EXPR, 0, NULL, 0, fe);
             }
-            fo_push(fo, kind, param, NULL, 0);
             i = e + 1;
         } else if (tpl[i] == '}' && i + 1 < n && tpl[i + 1] == '}') {
             lbuf[llen++] = '}'; i += 2;
@@ -1395,7 +1443,7 @@ static fast_out *fast_out_compile(const char *tpl) {
             lbuf[llen++] = tpl[i++];
         }
     }
-    if (llen > 0) fo_push(fo, FO_LIT, 0, lbuf, llen);
+    if (llen > 0) fo_push(fo, FO_LIT, 0, lbuf, llen, NULL);
     free(lbuf);
     return fo;
 }
@@ -1461,6 +1509,35 @@ static int fast_out_emit(const fast_out *fo, const char *chrom, int64_t pos, cha
         case FO_DEL: p = fo_put_i64(p, del); break;
         case FO_RS:  p = fo_put_i64(p, rs); break;
         case FO_FAIL: p = fo_put_i64(p, fl); break;
+        case FO_EXPR: {
+            if (!tot_done) {
+                for (int c = 0; c < CM_CAT_MAX; ++c)
+                    for (int b = 0; b < 5; ++b) tot[b] += cnt[c][b];
+                depth = tot[0] + tot[1] + tot[2] + tot[3] + tot[4];
+                tot_done = 1;
+            }
+            char bch = (strand_s == 0) ? (ref_ch ? ref_ch : 'N')
+                     : (strand_s == 1) ? ((ref_ch=='A')?'T':(ref_ch=='T')?'A':(ref_ch=='C')?'G':(ref_ch=='G')?'C':'N')
+                     : ((ref_ch=='A'||ref_ch=='T')?'A':(ref_ch?ref_ch:'N'));
+            fv v = fast_pile_eval_val(s->expr, chrom, pos, ref_ch, bch, motif,
+                                      tot, cnt, depth, ins, del, rs, fl, strand_s);
+            if (v.t == FV_NUM) {
+                int64_t iv = (int64_t)v.num;
+                if ((double)iv == v.num && v.num > -1e15 && v.num < 1e15) {
+                    p = fo_put_i64(p, iv);
+                } else {
+                    p += snprintf(p, (size_t)(end - p + 64), "%.14g", v.num);
+                }
+            } else if (v.t == FV_STR && v.str) {
+                size_t sl = strlen(v.str);
+                if (sl < (size_t)(end - p)) { memcpy(p, v.str, sl); p += sl; }
+                else { fwrite(buf, 1, (size_t)(p - buf), fp); p = buf; fwrite(v.str, 1, sl, fp); }
+            } else if (v.t == FV_BOOL && v.num != 0.0) {
+                memcpy(p, "true", 4); p += 4;
+            }
+            /* FV_NIL or false -> empty string, matching Lua tostring((expr) or '') */
+            break;
+        }
         }
     }
     *p++ = '\n';
@@ -1605,6 +1682,23 @@ void cm_expr_free(cm_expr *x) {
 
 int cm_expr_has_read(const cm_expr *x) { return x != NULL && x->read_ref != LUA_NOREF; }
 int cm_expr_has_pile(const cm_expr *x) { return x != NULL && x->pile_ref != LUA_NOREF; }
+int cm_expr_pile_rejects_empty_bases(const cm_expr *x) {
+    if (!x || !x->fast_pile) return 0;
+    const fast_expr *fp = (const fast_expr *)x->fast_pile;
+    for (int i = 0; i < fp->n_ins; ++i) {
+        if (fp->ins[i].op == BC_PUSH_FIELD) {
+            int f = fp->ins[i].a;
+            if (f == FP_RS || f == FP_FAIL || f == FP_POS || f == FP_REF
+                || f == FP_BASE || f == FP_CHROM || f == FP_MOTIF)
+                return 0;
+        }
+    }
+    int z[5] = {0, 0, 0, 0, 0};
+    if (fast_pile_eval(fp, "", 0, 'N', 'N', "", z, 0, 0, 0, 0, 0, 0)) return 0;
+    if (fast_pile_eval(fp, "", 0, 'N', 'N', "", z, 0, 0, 0, 0, 0, 1)) return 0;
+    if (fast_pile_eval(fp, "", 0, 'N', 'N', "", z, 0, 0, 0, 0, 0, -1)) return 0;
+    return 1;
+}
 int cm_expr_has_output(const cm_expr *x) { return x != NULL && x->output_ref != LUA_NOREF; }
 
 int cm_expr_read_constant(const cm_expr *x) {

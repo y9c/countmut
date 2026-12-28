@@ -58,7 +58,14 @@ click.rich_click.OPTION_GROUPS = {
         {"name": "Input/Output", "options": ["--input", "--reference", "--output"]},
         {
             "name": "Mode & Engine",
-            "options": ["--engine", "--region", "--bedfile", "--exclude", "--strand", "--threads"],
+            "options": [
+                "--engine",
+                "--region",
+                "--bedfile",
+                "--exclude",
+                "--strand",
+                "--threads",
+            ],
         },
         {
             "name": "Base/Allele / Output Options",

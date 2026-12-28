@@ -67,28 +67,28 @@ def data(tmp_path_factory):
         a.next_reference_start = start
         return a
 
-    Q40 = "I" * 9  # Phred 40
-    Q10 = "+" * 9  # Phred 10
+    q40 = "I" * 9  # Phred 40
+    q10 = "+" * 9  # Phred 10
     ok = [("NS", 0), ("Yf", 1), ("Zf", 0)]
     reads = [
         # plus reads, 9M at 0-based 0..8 (1-based 1..9)
         # p_hi: A at 0-based 4,5,6 (qpos 4,5,6 pass the gate) -> group 1
-        mk("p_hi", 0, 0, "GGGGAAATT", Q40, ok),
+        mk("p_hi", 0, 0, "GGGGAAATT", q40, ok),
         # p_lo: same bases but bq < 20 -> group 0
-        mk("p_lo", 0, 0, "GGGGAAATT", Q10, ok),
+        mk("p_lo", 0, 0, "GGGGAAATT", q10, ok),
         # p_g: G at 0-based 4, A at 5,6 -> group 1
-        mk("p_g", 0, 0, "GGGGGAATT", Q40, ok),
+        mk("p_g", 0, 0, "GGGGGAATT", q40, ok),
         # p_x: NS > 1 -> dropped entirely
-        mk("p_x", 0, 0, "GGGGAAATT", Q40, [("NS", 2), ("Yf", 1), ("Zf", 0)]),
+        mk("p_x", 0, 0, "GGGGAAATT", q40, [("NS", 2), ("Yf", 1), ("Zf", 0)]),
         # minus reads, 9M at 0-based 4..12.  bwa/minibwa store the SEQ of a
         # reverse-strand read in reference-forward orientation, so the stored
         # base equals the reference base (no complement needed).  reference
         # [4:13] = AAAACCCC + 1bp past the contig end.
-        mk("m_hi", 16, 4, "AAAACCCCC", Q40, ok),
+        mk("m_hi", 16, 4, "AAAACCCCC", q40, ok),
         # m_lo: no Yf -> group 0 at every base
-        mk("m_lo", 16, 4, "AAAACCCCC", Q40, [("NS", 0), ("Yf", 0), ("Zf", 0)]),
+        mk("m_lo", 16, 4, "AAAACCCCC", q40, [("NS", 0), ("Yf", 0), ("Zf", 0)]),
         # m_x: NS > 1 -> dropped entirely
-        mk("m_x", 16, 4, "AAAACCCCC", Q40, [("NS", 2), ("Yf", 1), ("Zf", 0)]),
+        mk("m_x", 16, 4, "AAAACCCCC", q40, [("NS", 2), ("Yf", 1), ("Zf", 0)]),
     ]
     reads.sort(key=lambda r: r.reference_start)
     with pysam.AlignmentFile(bam, "wb", header=header) as out:
@@ -119,26 +119,36 @@ def test_router_per_group_counts(data):
                 HDR,
             ],
         )
-        got = {(str(r[1]), str(r[2])): (int(r[3]), int(r[4]), int(r[5]), int(r[6]))
-               for r in rows}
+        got = {
+            (str(r[1]), str(r[2])): (int(r[3]), int(r[4]), int(r[5]), int(r[6]))
+            for r in rows
+        }
         exp = {
-            ("5", "+"): (1, 1, 0, 1),   # p_lo A g0; p_hi A g1; p_g G g1
-            ("5", "-"): (2, 0, 0, 0),   # m_hi qpos0->g0, m_lo g0 (drops excluded)
-            ("6", "+"): (1, 2, 0, 0),   # p_lo A g0; p_hi+p_g A g1
-            ("6", "-"): (2, 0, 0, 0),   # m_hi qpos1->g0, m_lo g0
+            ("5", "+"): (1, 1, 0, 1),  # p_lo A g0; p_hi A g1; p_g G g1
+            ("5", "-"): (2, 0, 0, 0),  # m_hi qpos0->g0, m_lo g0 (drops excluded)
+            ("6", "+"): (1, 2, 0, 0),  # p_lo A g0; p_hi+p_g A g1
+            ("6", "-"): (2, 0, 0, 0),  # m_hi qpos1->g0, m_lo g0
             ("7", "+"): (1, 2, 0, 0),
-            ("7", "-"): (1, 1, 0, 0),   # m_hi qpos2->g1, m_lo g0
+            ("7", "-"): (1, 1, 0, 0),  # m_hi qpos2->g1, m_lo g0
             # ('8', '+') is dropped: the plus reads store T there, so the
             # strand-aware -p filter (ref == 'A') sees base=T and rejects it.
-            ("8", "-"): (1, 1, 0, 0),   # m_hi qpos3->g1, m_lo g0
+            ("8", "-"): (1, 1, 0, 0),  # m_hi qpos3->g1, m_lo g0
         }
         assert got == exp, f"[{engine}] group counts mismatch:\ngot {got}\nexp {exp}"
 
 
 def test_engines_identical(data):
     bam, fa, ref = data
-    extra = ["--read-expr", ROUTER, "--pile-expr", "ref == 'A'",
-             "--output-expr", TPL, "--fmt-header", HDR]
+    extra = [
+        "--read-expr",
+        ROUTER,
+        "--pile-expr",
+        "ref == 'A'",
+        "--output-expr",
+        TPL,
+        "--fmt-header",
+        HDR,
+    ]
     a = run_c(bam, fa, engine="pileup", extra=extra)
     b = run_c(bam, fa, engine="read-walk", extra=extra)
     assert a == b, "engines diverged under the group router"
@@ -173,21 +183,50 @@ def test_drop_semantics(data):
     bam, fa, ref = data
     # Without the NS gate the same reads would add to the counts.
     no_ns = ROUTER.replace("([NS] <= 1) and ", "")
-    h1, rows1 = run_c(bam, fa, engine="pileup",
-                      extra=["--read-expr", no_ns, "--pile-expr", "ref == 'A'",
-                             "--output-expr", "{pos+1}\t{strand}\t{a.0 + a.1}",
-                             "--fmt-header", "pos\tstrand\ta"])
-    h2, rows2 = run_c(bam, fa, engine="pileup",
-                      extra=["--read-expr", ROUTER, "--pile-expr", "ref == 'A'",
-                             "--output-expr", "{pos+1}\t{strand}\t{a.0 + a.1}",
-                             "--fmt-header", "pos\tstrand\ta"])
+    h1, rows1 = run_c(
+        bam,
+        fa,
+        engine="pileup",
+        extra=[
+            "--read-expr",
+            no_ns,
+            "--pile-expr",
+            "ref == 'A'",
+            "--output-expr",
+            "{pos+1}\t{strand}\t{a.0 + a.1}",
+            "--fmt-header",
+            "pos\tstrand\ta",
+        ],
+    )
+    h2, rows2 = run_c(
+        bam,
+        fa,
+        engine="pileup",
+        extra=[
+            "--read-expr",
+            ROUTER,
+            "--pile-expr",
+            "ref == 'A'",
+            "--output-expr",
+            "{pos+1}\t{strand}\t{a.0 + a.1}",
+            "--fmt-header",
+            "pos\tstrand\ta",
+        ],
+    )
     d1 = {(str(r[0]), str(r[1])): int(r[2]) for r in rows1}
     d2 = {(str(r[0]), str(r[1])): int(r[2]) for r in rows2}
     # p_x adds 1 A at 0-based 4..6 (pos 5..7, +); m_x adds 1 A at 0-based
     # 4..12 (pos 5..8, -) via the no-NS gate.
-    for pos, s, add in (("5", "+", 1), ("6", "+", 1), ("7", "+", 1),
-                        ("8", "+", 0), ("5", "-", 1), ("6", "-", 1),
-                        ("7", "-", 1), ("8", "-", 1)):
+    for pos, s, add in (
+        ("5", "+", 1),
+        ("6", "+", 1),
+        ("7", "+", 1),
+        ("8", "+", 0),
+        ("5", "-", 1),
+        ("6", "-", 1),
+        ("7", "-", 1),
+        ("8", "-", 1),
+    ):
         assert d1[(pos, s)] == d2[(pos, s)] + add, (pos, s, d1, d2)
 
 
@@ -195,10 +234,17 @@ def test_boolean_backward_compat(data):
     """A boolean -e still behaves as a keep/drop filter (group 0 only)."""
     bam, fa, ref = data
     h, rows = run_c(
-        bam, fa, engine="pileup",
-        extra=["--read-expr", "bq >= 30",
-               "--output-expr", "{pos+1}\t{strand}\t{a}\t{a.0}\t{a.1}",
-               "--fmt-header", "pos\tstrand\ta\ta0\ta1"],
+        bam,
+        fa,
+        engine="pileup",
+        extra=[
+            "--read-expr",
+            "bq >= 30",
+            "--output-expr",
+            "{pos+1}\t{strand}\t{a}\t{a.0}\t{a.1}",
+            "--fmt-header",
+            "pos\tstrand\ta\ta0\ta1",
+        ],
     )
     by = {(str(r[0]), str(r[1])): (int(r[2]), int(r[3]), int(r[4])) for r in rows}
     # bq >= 30 keeps the Q40 reads (p_hi, p_g, p_x, m_hi, m_lo, m_x) and
@@ -216,16 +262,31 @@ def test_motif_window_and_revcomp(data):
     """--motif-pad 2: 5-mer window; minus rows get the reverse complement."""
     bam, fa, ref = data
     h, rows = run_c(
-        bam, fa, engine="pileup",
-        extra=["--read-expr", ROUTER, "--pile-expr", "ref == 'A'",
-               "--motif-pad", "2", "--output-expr", TPL_MOTIF,
-                       "--fmt-header", "chrom\tpos\tstrand\tmotif\ta0\ta1\tg0\tg1"],
+        bam,
+        fa,
+        engine="pileup",
+        extra=[
+            "--read-expr",
+            ROUTER,
+            "--pile-expr",
+            "ref == 'A'",
+            "--motif-pad",
+            "2",
+            "--output-expr",
+            TPL_MOTIF,
+            "--fmt-header",
+            "chrom\tpos\tstrand\tmotif\ta0\ta1\tg0\tg1",
+        ],
     )
     exp_motif = {
-        ("5", "+"): "GGAAA", ("5", "-"): "TTTCC",
-        ("6", "+"): "GAAAA", ("6", "-"): "TTTTC",
-        ("7", "+"): "AAAAC", ("7", "-"): "GTTTT",
-        ("8", "+"): "AAACC", ("8", "-"): "GGTTT",
+        ("5", "+"): "GGAAA",
+        ("5", "-"): "TTTCC",
+        ("6", "+"): "GAAAA",
+        ("6", "-"): "TTTTC",
+        ("7", "+"): "AAAAC",
+        ("7", "-"): "GTTTT",
+        ("8", "+"): "AAACC",
+        ("8", "-"): "GGTTT",
     }
     for r in rows:
         pos, s, motif = str(r[1]), str(r[2]), r[3]

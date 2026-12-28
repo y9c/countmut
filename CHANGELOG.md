@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-12-29
+
+### Performance & Memory (Real RNA-seq & DNA-seq Benchmark Driven)
+- **O(1) sweep-line delta event map for CIGAR `N` (ref-skip) & long `fail` spans in `read-walk`.**
+  Replaced per-position intron hash inserts (`sm_get` over 262.7M intron bp on
+  CAM-seq and 127.7M bp on UBS-seq) with start/end `+1`/`-1` delta events, plus
+  lossless empty-intron skipping when `-p` (`cm_expr_pile_rejects_empty_bases`)
+  is provably false on zero-base sites. Eliminates 10.86 billion `ovf_scan`
+  iterations and ~600 MiB of overflow RAM on spliced RNA-seq.
+- **Unified single-buffer dense + sparse `frag_ovl_t` covering `pos == mpos` and spliced pairs.**
+  Shrank `rw_w` from 24 B to 4 B, replaced dual-mate inline buffers with a
+  single 1 KB dense inline buffer (`<= 256 bp`), added a sparse sorted 2-pointer
+  streaming merge for spliced overlaps (`> 256 bp`), routed `pos == mpos` pairs
+  (94.7% of CAM-seq, 85.7% of eTAM-seq) through `fovl` instead of `posq`, and
+  added sweep-line partial prefix flushing (`frag_ovl_flush_before`) so long
+  spliced orphan mates never lose bases behind `sm.head`.
+- **Full bytecode-powered `fast_out` (`--output-format`) formatter (both engines).**
+  Added `FO_EXPR` + per-category base fields (`a0..n3`, `a.0..n.3`) to the C
+  bytecode VM so ternary output expressions such as
+  `{strand_code == -1 and a0 or t0}` run with zero Lua VM calls per emitted site.
+- **Shared read-only FASTA sequence cache (`ref_cache_t`) & empty/missing contig skipping.**
+  Loads and uppercases each contig once across all worker threads (reducing
+  4-thread chr22 RSS from ~210 MiB to ~60 MiB in both engines) and skips contigs
+  absent from the FASTA or with 0 mapped reads in the BAI index.
+- **Real `sycamore2` (`cnode24`, 4 threads, 6 real BAMs) results (342/342 runs 100% SHA256 identical):**
+  - Total wall time: `v0.3.5 pileup` 24.86s → `v0.3.8 pileup` 17.99s → `v0.3.8 read-walk` 26.46s → **`v0.3.9 read-walk` 8.25s** (**3.01× faster than v0.3.5**, **2.18× faster than v0.3.8 pileup**, **3.21× faster than v0.3.8 read-walk**).
+  - RNA m6A-CAM: **14.61s / 827 MiB → 2.00s / 60 MiB** (7.3× faster, 13.8× less RSS).
+  - RNA m6A-eTAM: **3.11s / 391 MiB → 1.26s / 37 MiB** (2.5× faster, 10.6× less RSS).
+  - RNA m5C-UBS: **3.82s / 463 MiB → 1.23s / 60 MiB** (3.1× faster, 7.7× less RSS).
+
+### Fixed
+- Fixed GitHub Actions Ruff formatting/lint failures across `countmut/`, `tests/`, and `scripts/`.
+
 ## [0.3.8] - 2026-12-28
 
 ### Performance & Memory

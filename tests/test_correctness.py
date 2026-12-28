@@ -113,12 +113,13 @@ def test_reverse_read_not_complemented(tmp_path):
             lambda h: _mk(h, "rev", 16, 0, "ACGTACGTAC"),
         ],
     )
-    _h, rows = run_c(bam, fa, engine="read-walk", region="chr1:1-5",
-                     extra=["--strandless"])
+    _h, rows = run_c(
+        bam, fa, engine="read-walk", region="chr1:1-5", extra=["--strandless"]
+    )
     row = [r for r in rows if r[1] == 1][0]
-    a, c, g, t = row[4], row[5], row[6], row[7]
+    a, _c, _g, t = row[4], row[5], row[6], row[7]
     # Both reads carry reference 'A' at 0-based 0 -> A must dominate.
-    assert a == 2 and t == 0, (row)
+    assert a == 2 and t == 0, row
 
 
 # ---------------------------------------------------------------------------
