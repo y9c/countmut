@@ -1473,6 +1473,78 @@ int cm_expr_route(cm_expr *x, const bam1_t *b, const char *rname, const char *mr
     return slot;
 }
 
+void cm_expr_route_span(cm_expr *x, const bam1_t *b, const char *rname,
+                        const char *mrname, int qpos0, int len,
+                        int strand_sign, const char *ref_seq,
+                        int8_t *out_slots) {
+    if (x == NULL || x->read_ref == LUA_NOREF) {
+        memset(out_slots, 0, (size_t)len);
+        return;
+    }
+    if (x->fast_read) {
+        const fast_expr *p = (const fast_expr *)x->fast_read;
+        const int n_ins = p->n_ins;
+        const bc_instr *ins = p->ins;
+        const int lq = (int)b->core.l_qseq;
+        const uint8_t *qual_p = bam_get_qual(b);
+        const uint8_t *seq_p = bam_get_seq(b);
+        const int rev = bam_is_rev(b) ? 1 : 0;
+        const double d_mapq = (double)b->core.qual;
+        const double d_flag = (double)b->core.flag;
+        const double d_pos1 = (double)(b->core.pos + 1);
+        const double d_lq = (double)lq;
+        const double d_r1 = (b->core.flag & BAM_FREAD1) ? 1.0 : 0.0;
+        const double d_r2 = (b->core.flag & 128) ? 1.0 : 0.0;
+        const double d_rev = (double)rev;
+        const double d_ncig = (double)b->core.n_cigar;
+        const double d_strand = (double)strand_sign;
+        fv stack[64];
+        for (int k = 0; k < len; ++k) {
+            const int qpos = qpos0 + k;
+            const char ref_ch = ref_seq ? ref_seq[k] : 'N';
+            int sp = 0;
+            for (int i = 0; i < n_ins; ++i) {
+                const bc_instr *in = &ins[i];
+                switch (in->op) {
+                case BC_PUSH_NUM: stack[sp].t = FV_NUM; stack[sp].num = p->nums[in->a]; sp++; break;
+                case BC_PUSH_STR: stack[sp].t = FV_STR; stack[sp].str = p->strs[in->a]; sp++; break;
+                case BC_PUSH_FIELD: {
+                    fv v = { 0.0, NULL, FV_NUM };
+                    switch (in->a) {
+                    case F_BQ:     v.num = (qpos >= 0 && qpos < lq) ? (int)qual_p[qpos] : -1; break;
+                    case F_MAPQ:   v.num = d_mapq; break;
+                    case F_BASE:   v.t = FV_STR; v.str = (qpos >= 0 && qpos < lq) ? FBASE_STR[bam_seqi(seq_p, qpos) & 15] : "?"; break;
+                    case F_STRAND: v.num = d_strand; break;
+                    case F_QPOS:   v.num = (double)qpos; break;
+                    case F_REF:    v.t = FV_STR; v.str = fchar_s(ref_ch); break;
+                    case F_FLAG:   v.num = d_flag; break;
+                    case F_POS:    v.num = d_pos1; break;
+                    case F_QLEN:   v.num = d_lq; break;
+                    case F_R1:     v.num = d_r1; break;
+                    case F_R2:     v.num = d_r2; break;
+                    case F_IS_REV: v.num = d_rev; break;
+                    case F_NCIGAR: v.num = d_ncig; break;
+                    case F_DIST5:  v.num = (double)(rev ? (lq - qpos) : qpos); break;
+                    case F_DIST3:  v.num = (double)(rev ? qpos : (lq - qpos)); break;
+                    default:       v.t = FV_BOOL; v.num = 0; break;
+                    }
+                    stack[sp++] = v;
+                    break;
+                }
+                default: sp = fast_expr_run_bc(stack, sp, in); break;
+                }
+            }
+            fv r = stack[sp - 1];
+            out_slots[k] = (r.t == FV_BOOL && r.num != 0.0) ? 0 : -1;
+        }
+        return;
+    }
+    for (int k = 0; k < len; ++k) {
+        out_slots[k] = (int8_t)cm_expr_route(x, b, rname, mrname, qpos0 + k,
+                                             strand_sign, ref_seq ? ref_seq[k] : 'N');
+    }
+}
+
 /* Populate the per-site pile namespace (flat globals + pile.* table) used by
  * both -p and the -o output template.  `cnt` is [CM_CAT_MAX][5] (category x
  * base) for the evaluated scope: per-strand when emitting a template row, the

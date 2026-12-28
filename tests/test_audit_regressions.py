@@ -416,3 +416,29 @@ def test_second_pass_fast_expr_bed_error_and_ident_matching(tmp_path):
         ecfg=EngineConfig(bedfile=bed),
     )
     assert res_ok["success"] is True and res_ok["total_sites"] == 6  # 3 pos x 2 strands
+
+
+def test_ring_buffer_wrap_and_huge_splice_overflow(tmp_path):
+    """Verify read-walk sweep-line ring buffer wraparound (>2048 bp) and
+    overflow hash merge for spliced reads spanning >2048 bp match pileup."""
+    ref = "ACGT" * 2000  # 8000 bp
+    reads = []
+    # Reads across 0..7800 forcing multiple ring-buffer flushes + wraparounds
+    for pos in range(0, 7600, 500):
+        reads.append(lambda h, p=pos: _mk(h, f"r_{p}", 0, p, ref[p : p + 50]))
+        reads.append(lambda h, p=pos: _mk(h, f"p_{p}", 99, p + 10, ref[p + 10 : p + 50], mpos=p + 30, isize=60))
+        reads.append(lambda h, p=pos: _mk(h, f"p_{p}", 147, p + 30, ref[p + 30 : p + 70], mpos=p + 10, isize=-60))
+    # Huge spliced read spanning 5000 bp (> SM_RING_CAP = 2048) -> exercises ovf merge
+    reads.append(
+        lambda h: _mk(h, "big_splice", 0, 100, ref[100:120] + ref[5120:5140], cigar="20M5000N20M")
+    )
+    bam, fa = _write_bam(str(tmp_path / "ring_ovf"), ref, reads)
+    for extra in (
+        [],
+        ["--strandless"],
+        ["--read-expr", "bq >= 20 and dist5 >= 2"],
+        ["--count-indels"],
+    ):
+        rw = run_c(bam, fa, engine="read-walk", extra=extra)
+        pl = run_c(bam, fa, engine="pileup", extra=extra)
+        assert rw == pl, f"ring-buffer read-walk diverged from pileup with {extra}"

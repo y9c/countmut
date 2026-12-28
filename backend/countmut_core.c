@@ -169,10 +169,19 @@ void *bed_read(const char *fn);
 int bed_overlap(const void *_h, const char *chr, int beg, int end);
 void bed_destroy(void *_h);
 
+/* Sweep-line ring buffer size for read-walk: 2048 slots * 192 B = 384 KB
+ * per worker (fits inside L2 cache, reused across all bins). */
+#define SM_RING_CAP   2048
+#define SM_RING_MASK  (SM_RING_CAP - 1)
+#define SM_RING_WORDS (SM_RING_CAP / 64)
+
 /* per-worker reusable state */
 typedef struct {
     khash_t(qn) *kh;
     int *sel, *mapq_a, *r1_a, *q_a, *g_a, *s_a, sel_cap;
+    site_t *rw_ring;      /* lazy 384 KB ring buffer for read-walk */
+    int8_t *span_slots;   /* lazy per-CIGAR-op -e batch buffer */
+    int span_cap;
     char *motif_buf;      /* reference-forward motif window (per-site) */
     char *motif_rc_buf;   /* reverse-complemented copy for the minus-strand row */
     char *chr_seq; int chr_len, last_tid;
@@ -191,6 +200,9 @@ static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
     w->kh = kh_init(qn);
     w->sel = w->mapq_a = w->r1_a = w->q_a = w->g_a = w->s_a = NULL;
     w->sel_cap = 0;
+    w->rw_ring = NULL;
+    w->span_slots = NULL;
+    w->span_cap = 0;
     w->motif_buf = (char *)malloc(2 * pad + 2);
     w->motif_rc_buf = (char *)malloc(2 * pad + 2);
     w->chr_seq = NULL; w->chr_len = 0; w->last_tid = -1;
@@ -215,6 +227,8 @@ static void worker_free(worker_t *w) {
     if (w->q_a) free(w->q_a);
     if (w->g_a) free(w->g_a);
     if (w->s_a) free(w->s_a);
+    if (w->rw_ring) free(w->rw_ring);
+    if (w->span_slots) free(w->span_slots);
     if (w->motif_buf) free(w->motif_buf);
     if (w->motif_rc_buf) free(w->motif_rc_buf);
     if (w->chr_seq) free(w->chr_seq);
@@ -821,72 +835,145 @@ KHASH_INIT(posi, khint64_t, int, 1, posi_hash, kh_int64_hash_equal)
 /* winner of a (pos,qname) dedup bucket */
 typedef struct { int mapq, r1, qual, strand, base, slot; } rw_w;
 
-/* growable map pos -> site_t (one entry per visited reference position).
- * When the fast-dna fast path is active, `arr` is a dense fixed array over
- * [arr_beg, arr_beg+arr_len) and sm_get() is an O(1) index instead of a hash
- * lookup; otherwise the hash map is used. */
+/* Sweep-line L2-resident ring buffer over [head, head + SM_RING_CAP).
+ * In a coordinate-sorted BAM, once reads advance past `pos`, no future read
+ * can touch `pos`, so finalized slots are emitted and zeroed immediately.
+ * Huge-intron spliced reads spanning >= SM_RING_CAP spill only their far
+ * positions into the lazy overflow hash `ovf` and merge back when `head`
+ * reaches them. */
 typedef struct {
-    khash_t(posi) *pm;
-    int64_t *spos;
-    site_t *st;
-    int n, cap;
-    site_t *arr; uint64_t *tbits; int64_t arr_beg; int arr_len, n_twords, use_dense;
+    site_t *ring;                 /* borrowed from worker_t.rw_ring (384 KB) */
+    uint64_t tbits[SM_RING_WORDS];
+    int64_t head, beg, end;
+    khash_t(posi) *ovf;           /* lazy overflow for pos >= head + SM_RING_CAP */
+    site_t *ovf_st;
+    int ovf_n, ovf_cap;
 } sitemap_t;
 
-static void sm_init(sitemap_t *m, int use_dense, int64_t beg, int64_t end) {
+static void sm_init(sitemap_t *m, worker_t *w, int64_t beg, int64_t end) {
     memset(m, 0, sizeof(*m));
-    m->arr_beg = beg;
-    if (use_dense && end > beg) {
-        m->use_dense = 1;
-        m->arr_len = (int)(end - beg);
-        m->n_twords = (m->arr_len + 63) >> 6;
-    } else {
-        m->pm = kh_init(posi);
-    }
-}
-static inline void sm_ensure_arr(sitemap_t *m) {
-    if (__builtin_expect(!m->arr, 0)) {
-        m->arr = (site_t *)calloc((size_t)m->arr_len, sizeof(site_t));
-        m->tbits = (uint64_t *)calloc((size_t)m->n_twords, sizeof(uint64_t));
-    }
+    if (!w->rw_ring) w->rw_ring = (site_t *)calloc(SM_RING_CAP, sizeof(site_t));
+    m->ring = w->rw_ring;
+    m->head = beg;
+    m->beg = beg;
+    m->end = end;
 }
 static void sm_free(sitemap_t *m) {
-    if (m->pm) kh_destroy(posi, m->pm);
-    free(m->spos); free(m->st);
-    free(m->arr); free(m->tbits);
+    /* Ensure any remaining dirty ring slots are zeroed for the next bin */
+    for (int wi = 0; wi < SM_RING_WORDS; ++wi) {
+        uint64_t bits = m->tbits[wi];
+        while (bits) {
+            int b0 = __builtin_ctzll(bits);
+            bits &= bits - 1;
+            site_zero(&m->ring[(wi << 6) + b0]);
+        }
+    }
+    if (m->ovf) kh_destroy(posi, m->ovf);
+    free(m->ovf_st);
     memset(m, 0, sizeof(*m));
 }
-/* NOTE: the returned pointer is only valid until the next sm_get() (a later
- * insert may realloc), so it must be used immediately and never retained. */
+static inline void site_merge(site_t *dst, const site_t *src) {
+    for (int s = 0; s < 2; ++s) {
+        for (int c = 0; c < CM_CAT_MAX; ++c)
+            for (int b = 0; b < 5; ++b)
+                dst->cnt[s][c][b] += src->cnt[s][c][b];
+        dst->ins[s] += src->ins[s];
+        dst->del[s] += src->del[s];
+        dst->refskip[s] += src->refskip[s];
+        dst->fail[s] += src->fail[s];
+    }
+}
 static site_t *sm_get(sitemap_t *m, int64_t pos) {
-    if (m->use_dense) {
-        int64_t i = pos - m->arr_beg;
-        if (i >= 0 && i < m->arr_len) {
-            sm_ensure_arr(m);
-            m->tbits[i >> 6] |= 1ULL << (i & 63);
-            return &m->arr[i];
-        }
-        return NULL;   /* out of region: caller should not hit this */
+    if (pos < m->beg || pos >= m->end) return NULL;
+    int64_t d = pos - m->head;
+    if ((uint64_t)d < SM_RING_CAP) {
+        uint32_t slot = (uint32_t)(pos & SM_RING_MASK);
+        m->tbits[slot >> 6] |= 1ULL << (slot & 63);
+        return &m->ring[slot];
     }
-    khint_t k = kh_get(posi, m->pm, pos);
-    if (k != kh_end(m->pm)) return &m->st[kh_val(m->pm, k)];
-    int ret; k = kh_put(posi, m->pm, pos, &ret);
-    if (m->n == m->cap) {
-        m->cap = m->cap ? m->cap * 2 : 64;
-        m->st = (site_t *)realloc(m->st, (size_t)m->cap * sizeof(site_t));
-        m->spos = (int64_t *)realloc(m->spos, (size_t)m->cap * sizeof(int64_t));
+    if (!m->ovf) m->ovf = kh_init(posi);
+    khint_t k = kh_get(posi, m->ovf, pos);
+    if (k != kh_end(m->ovf)) return &m->ovf_st[kh_val(m->ovf, k)];
+    int ret; k = kh_put(posi, m->ovf, pos, &ret);
+    if (m->ovf_n == m->ovf_cap) {
+        m->ovf_cap = m->ovf_cap ? m->ovf_cap * 2 : 64;
+        m->ovf_st = (site_t *)realloc(m->ovf_st, (size_t)m->ovf_cap * sizeof(site_t));
     }
-    int idx = m->n++;
-    kh_val(m->pm, k) = idx;
-    m->spos[idx] = pos;
-    site_zero(&m->st[idx]);
-    return &m->st[idx];
+    int idx = m->ovf_n++;
+    kh_val(m->ovf, k) = idx;
+    site_zero(&m->ovf_st[idx]);
+    return &m->ovf_st[idx];
 }
 
-typedef struct { int64_t pos; int idx; } site_ord;
-static int cmp_site_ord(const void *a, const void *b) {
-    int64_t x = ((const site_ord *)a)->pos, y = ((const site_ord *)b)->pos;
-    return (x > y) - (x < y);
+/* Emit and zero all occupied ring slots in contiguous slot slice [a, b)
+ * corresponding to genomic positions starting at `base_pos`. */
+static void sm_emit_slice(sitemap_t *m, worker_t *w, const cm_config *cfg,
+                          bam_hdr_t *hdr, FILE *fp, int tid,
+                          uint32_t a, uint32_t b, int64_t base_pos,
+                          int emit_plus, int emit_minus) {
+    if (a >= b) return;
+    uint32_t w0 = a >> 6, w1 = (b - 1) >> 6;
+    for (uint32_t wi = w0; wi <= w1; ++wi) {
+        uint64_t mask = ~0ULL;
+        if (wi == w0 && (a & 63)) mask &= (~0ULL << (a & 63));
+        if (wi == w1 && (b & 63)) mask &= ((1ULL << (b & 63)) - 1ULL);
+        uint64_t bits = m->tbits[wi] & mask;
+        if (!bits) continue;
+        m->tbits[wi] &= ~bits;
+        while (bits) {
+            int b0 = __builtin_ctzll(bits);
+            bits &= bits - 1;
+            uint32_t slot = (wi << 6) + (uint32_t)b0;
+            int64_t pos = base_pos + (int64_t)(slot - a);
+            if (pos >= 0 && pos < w->chr_len) {
+                char ref_ch = w->chr_seq[pos];
+                int bed_ok = 1;
+                if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) bed_ok = 0;
+                if (bed_ok && w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) bed_ok = 0;
+                if (bed_ok) {
+                    int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
+                                                        &m->ring[slot], pos, ref_ch);
+                    if (smask) {
+                        emit_site(w, cfg, hdr, fp, tid, pos, ref_ch, &m->ring[slot],
+                                  emit_plus && (smask & 1), emit_minus && (smask & 2));
+                    }
+                }
+            }
+            site_zero(&m->ring[slot]);
+        }
+    }
+}
+
+/* Advance sweep-line head up to `limit` (<= m->end), flushing and emitting all
+ * finalized sites in [m->head, limit) in strictly increasing genomic order. */
+static void sm_flush_to(sitemap_t *m, worker_t *w, const cm_config *cfg,
+                        bam_hdr_t *hdr, FILE *fp, int tid, int64_t limit,
+                        int emit_plus, int emit_minus) {
+    if (limit > m->end) limit = m->end;
+    while (m->head < limit) {
+        int64_t step_end = (limit - m->head > SM_RING_CAP) ? (m->head + SM_RING_CAP) : limit;
+        if (m->ovf && kh_size(m->ovf) > 0) {
+            for (khint_t k = kh_begin(m->ovf); k != kh_end(m->ovf); ++k) {
+                if (!kh_exist(m->ovf, k)) continue;
+                int64_t pos = kh_key(m->ovf, k);
+                if (pos >= m->head && pos < step_end) {
+                    uint32_t slot = (uint32_t)(pos & SM_RING_MASK);
+                    m->tbits[slot >> 6] |= 1ULL << (slot & 63);
+                    site_merge(&m->ring[slot], &m->ovf_st[kh_val(m->ovf, k)]);
+                    kh_del(posi, m->ovf, k);
+                }
+            }
+            if (kh_size(m->ovf) == 0) m->ovf_n = 0;
+        }
+        uint32_t s0 = (uint32_t)(m->head & SM_RING_MASK);
+        uint32_t cnt = (uint32_t)(step_end - m->head);
+        uint32_t first = (s0 + cnt <= SM_RING_CAP) ? cnt : (SM_RING_CAP - s0);
+        sm_emit_slice(m, w, cfg, hdr, fp, tid, s0, s0 + first, m->head, emit_plus, emit_minus);
+        if (cnt > first) {
+            sm_emit_slice(m, w, cfg, hdr, fp, tid, 0, cnt - first, m->head + first, emit_plus, emit_minus);
+        }
+        m->head = step_end;
+    }
 }
 
 /* ---- read-walk fast-path helpers -------------------------------------------
@@ -1099,12 +1186,12 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
     khash_t(dupeset) *dupe_qids = kh_init(dupeset);
     int qname_n = 0;
     rw_w *wins = NULL; int wins_cap = 0, wins_n = 0;
-    /* Universal dense O(1) array sitemap for intervals <= 500 kb (works for
-     * both stranded and strandless, with or without -p/motif/BED/indels). */
-    int use_dense = (end > beg && (end - beg) <= 500000);
-    int fast_dna = use_dense;
-    sitemap_t sm; sm_init(&sm, use_dense, beg, end);
-    if (cfg->verbose && fast_dna) fprintf(stderr, "[countmut] fast-dna region %d:%d-%d\n", tid, beg, end);
+    /* Sweep-line L2-resident ring buffer (384 KB per worker, reused across all
+     * bins).  `fast_dna` is always 1 so per-fragment fovl buffering is active. */
+    int fast_dna = 1;
+    sitemap_t sm; sm_init(&sm, w, beg, end);
+    const int emit_plus = cfg->strand_process != CM_STRAND_REVERSE;
+    const int emit_minus = cfg->strand_process != CM_STRAND_FORWARD;
 
     const int has_read_expr = (w->expr && cm_expr_has_read(w->expr));
     const int rc_const = (has_read_expr && cm_expr_read_constant(w->expr));
@@ -1113,6 +1200,44 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
     bam1_t *b = bam_init1();
     int ret;
     while ((ret = (aux.itr ? sam_itr_next(aux.fp, aux.itr, b) : sam_read1(aux.fp, aux.hdr, b))) >= 0) {
+        /* Sweep-line flush: in a coordinate-sorted BAM no future read can touch
+         * positions < b->core.pos.  Whenever the frontier moves >= 1024 bp past
+         * sm.head, flush finalized overlaps & ring slots so memory stays tiny
+         * and hot in L2 cache. */
+        if (b->core.pos - sm.head >= (SM_RING_CAP >> 1)) {
+            int64_t flush_lim = b->core.pos < end ? b->core.pos : end;
+            if (kh_size(fovl_h) > 0) {
+                for (khint_t k = kh_begin(fovl_h); k != kh_end(fovl_h); ++k) {
+                    if (!kh_exist(fovl_h, k)) continue;
+                    frag_ovl_t *fo2 = kh_val(fovl_h, k);
+                    if (fo2->ref_start + fo2->L <= flush_lim) {
+                        frag_ovl_flush(fo2, &sm, beg, end);
+                        kh_del(fovl, fovl_h, k);
+                        frag_ovl_free(fo2);
+                    }
+                }
+            }
+            if (kh_size(h) > 0) {
+                for (khint_t k = kh_begin(h); k != kh_end(h); ++k) {
+                    if (!kh_exist(h, k)) continue;
+                    int64_t ppos = kh_key(h, k).pos;
+                    if (ppos < flush_lim) {
+                        const rw_w *win = &wins[kh_val(h, k)];
+                        site_t *st = sm_get(&sm, ppos);
+                        if (st) st->cnt[win->strand][win->slot][win->base]++;
+                        kh_del(posq, h, k);
+                    }
+                }
+            }
+            sm_flush_to(&sm, w, cfg, hdr, fp, tid, flush_lim, emit_plus, emit_minus);
+            if (kh_size(h) == 0 && kh_size(fovl_h) == 0 && kh_size(dupe_qids) == 0 && kh_size(qnids) > 256) {
+                for (khint_t k = kh_begin(qnids); k != kh_end(qnids); ++k)
+                    if (kh_exist(qnids, k)) free((void *)(uintptr_t)kh_key(qnids, k));
+                kh_clear(qn2id, qnids);
+                qname_n = 0;
+                wins_n = 0;
+            }
+        }
         int s = bio_strand(b);
         if (cfg->strand_process == CM_STRAND_FORWARD && s != 0) continue;
         if (cfg->strand_process == CM_STRAND_REVERSE && s != 1) continue;
@@ -1276,52 +1401,96 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                     if (fast_dna && ovl == 0) {
                         int64_t lo_k = (beg > rcur) ? (beg - rcur) : 0;
                         int64_t hi_k = (end - rcur < len) ? (end - rcur) : len;
+                        if (qcur + (uint32_t)hi_k > qlen) hi_k = (int64_t)qlen - (int64_t)qcur;
                         if (lo_k < hi_k) {
-                            sm_ensure_arr(&sm);
                             const uint8_t *seq_p = bam_get_seq(b);
-                            int64_t off_base = rcur - beg;
-                            site_t *arr_base = sm.arr + off_base;
-                            uint64_t *tb = sm.tbits;
-                            for (int64_t k = lo_k; k < hi_k; ++k) {
-                                uint32_t qpos = qcur + (uint32_t)k;
-                                if (qpos >= qlen) break;
-                                int base_i = nt16_index(bam_seqi(seq_p, qpos));
-                                int cat = read_slot;
-                                if (rc_perbase) {
-                                    int64_t ref_pos = rcur + k;
-                                    cat = cm_expr_route(w->expr, b, hdr->target_name[tid],
-                                        (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets) ? hdr->target_name[b->core.mtid] : "",
-                                        (int)qpos, s ? -1 : 1,
-                                        (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
-                                    if (cat < 0) continue;
+                            int64_t span_n = hi_k - lo_k;
+                            int64_t r0 = rcur + lo_k;
+                            int in_ring = (r0 >= sm.head && r0 + span_n <= sm.head + SM_RING_CAP);
+                            if (!rc_perbase) {
+                                if (in_ring) {
+                                    site_t *ring = sm.ring;
+                                    uint64_t *tb = sm.tbits;
+                                    for (int64_t k = lo_k; k < hi_k; ++k) {
+                                        uint32_t slot = (uint32_t)((rcur + k) & SM_RING_MASK);
+                                        tb[slot >> 6] |= 1ULL << (slot & 63);
+                                        ring[slot].cnt[s][read_slot][NT16_LUT[bam_seqi(seq_p, qcur + (uint32_t)k)]]++;
+                                    }
+                                } else {
+                                    for (int64_t k = lo_k; k < hi_k; ++k) {
+                                        site_t *st = sm_get(&sm, rcur + k);
+                                        if (st) st->cnt[s][read_slot][NT16_LUT[bam_seqi(seq_p, qcur + (uint32_t)k)]]++;
+                                    }
                                 }
-                                int64_t idx = off_base + k;
-                                tb[idx >> 6] |= 1ULL << (idx & 63);
-                                arr_base[k].cnt[s][cat][base_i]++;
+                            } else {
+                                if (span_n > w->span_cap) {
+                                    w->span_cap = (int)span_n + 256;
+                                    w->span_slots = (int8_t *)realloc(w->span_slots, (size_t)w->span_cap);
+                                }
+                                const char *mrn = (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                                      ? hdr->target_name[b->core.mtid] : "";
+                                const char *rseq = (r0 >= 0 && r0 + span_n <= w->chr_len)
+                                                       ? (w->chr_seq + r0) : NULL;
+                                cm_expr_route_span(w->expr, b, hdr->target_name[tid], mrn,
+                                                   (int)(qcur + (uint32_t)lo_k), (int)span_n,
+                                                   s ? -1 : 1, rseq, w->span_slots);
+                                const int8_t *sl = w->span_slots;
+                                if (in_ring) {
+                                    site_t *ring = sm.ring;
+                                    uint64_t *tb = sm.tbits;
+                                    for (int64_t j = 0; j < span_n; ++j) {
+                                        int cat = sl[j];
+                                        if (cat < 0) continue;
+                                        uint32_t slot = (uint32_t)((r0 + j) & SM_RING_MASK);
+                                        tb[slot >> 6] |= 1ULL << (slot & 63);
+                                        ring[slot].cnt[s][cat][NT16_LUT[bam_seqi(seq_p, qcur + (uint32_t)(lo_k + j))]]++;
+                                    }
+                                } else {
+                                    for (int64_t j = 0; j < span_n; ++j) {
+                                        int cat = sl[j];
+                                        if (cat < 0) continue;
+                                        site_t *st = sm_get(&sm, r0 + j);
+                                        if (st) st->cnt[s][cat][NT16_LUT[bam_seqi(seq_p, qcur + (uint32_t)(lo_k + j))]]++;
+                                    }
+                                }
                             }
                         }
                     } else if (use_fovl) {
-                        for (int k = 0; k < len; ++k) {
-                            int64_t ref_pos = rcur + k;
-                            if (ref_pos < beg || ref_pos >= end) continue;
-                            uint32_t qpos = qcur + (uint32_t)k;
-                            if (qpos >= qlen) break;
-                            int in_ovl = (ref_pos >= ovl_lo && ref_pos < ovl_hi);
-                            int base_i = ref_frame_base(b, qpos);
-                            int cat = read_slot;
+                        int64_t lo_k = (beg > rcur) ? (beg - rcur) : 0;
+                        int64_t hi_k = (end - rcur < len) ? (end - rcur) : len;
+                        if (qcur + (uint32_t)hi_k > qlen) hi_k = (int64_t)qlen - (int64_t)qcur;
+                        if (lo_k < hi_k) {
+                            int64_t span_n = hi_k - lo_k;
+                            int64_t r0 = rcur + lo_k;
+                            const uint8_t *seq_p = bam_get_seq(b);
+                            const uint8_t *qual_p = bam_get_qual(b);
+                            const int8_t *sl = NULL;
                             if (rc_perbase) {
-                                cat = cm_expr_route(w->expr, b, hdr->target_name[tid],
-                                    (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets) ? hdr->target_name[b->core.mtid] : "",
-                                    (int)qpos, s ? -1 : 1,
-                                    (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
-                                if (cat < 0) continue;
+                                if (span_n > w->span_cap) {
+                                    w->span_cap = (int)span_n + 256;
+                                    w->span_slots = (int8_t *)realloc(w->span_slots, (size_t)w->span_cap);
+                                }
+                                const char *mrn = (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                                      ? hdr->target_name[b->core.mtid] : "";
+                                const char *rseq = (r0 >= 0 && r0 + span_n <= w->chr_len)
+                                                       ? (w->chr_seq + r0) : NULL;
+                                cm_expr_route_span(w->expr, b, hdr->target_name[tid], mrn,
+                                                   (int)(qcur + (uint32_t)lo_k), (int)span_n,
+                                                   s ? -1 : 1, rseq, w->span_slots);
+                                sl = w->span_slots;
                             }
-                            if (!in_ovl) {
-                                site_t *st = sm_get(&sm, ref_pos);
-                                if (st) st->cnt[s][cat][base_i]++;
-                            } else {
-                                int qual = (int)bam_get_qual(b)[qpos];
-                                frag_ovl_store(fo, mate, ref_pos, mapq, r1f, qual, s, base_i, cat);
+                            for (int64_t j = 0; j < span_n; ++j) {
+                                int cat = sl ? sl[j] : read_slot;
+                                if (cat < 0) continue;
+                                int64_t ref_pos = r0 + j;
+                                uint32_t qpos = qcur + (uint32_t)(lo_k + j);
+                                int base_i = NT16_LUT[bam_seqi(seq_p, qpos)];
+                                if (ref_pos < ovl_lo || ref_pos >= ovl_hi) {
+                                    site_t *st = sm_get(&sm, ref_pos);
+                                    if (st) st->cnt[s][cat][base_i]++;
+                                } else {
+                                    frag_ovl_store(fo, mate, ref_pos, mapq, r1f, (int)qual_p[qpos], s, base_i, cat);
+                                }
                             }
                         }
                     } else {
@@ -1372,70 +1541,21 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
         }
     }
 
-    /* flush dedup winners into the per-position sites */
+    /* flush remaining dedup winners & orphan overlaps, then emit [sm.head, end) */
     for (khint_t k = kh_begin(h); k != kh_end(h); ++k) {
         if (!kh_exist(h, k)) continue;
         int64_t pos = kh_key(h, k).pos;
         const rw_w *win = &wins[kh_val(h, k)];
-        int cat = win->slot;
         site_t *st = sm_get(&sm, pos);
-        st->cnt[win->strand][cat][win->base]++;
+        if (st) st->cnt[win->strand][win->slot][win->base]++;
     }
-
-    /* flush any orphan overlap fragments (mate missing / outside region) */
     for (khint_t k = kh_begin(fovl_h); k != kh_end(fovl_h); ++k) {
         if (!kh_exist(fovl_h, k)) continue;
         frag_ovl_t *fo = kh_val(fovl_h, k);
         frag_ovl_flush(fo, &sm, beg, end);
         frag_ovl_free(fo);
     }
-
-    /* emit sites in position order */
-    const int emit_plus = cfg->strand_process != CM_STRAND_REVERSE;
-    const int emit_minus = cfg->strand_process != CM_STRAND_FORWARD;
-    if (sm.use_dense) {
-        /* Dense array with 64-bit occupancy bitset: skips empty regions in
-         * O(1) and never invokes -p on uncovered positions (exact parity with
-         * pileup). */
-        if (sm.arr) {
-            for (int wi = 0; wi < sm.n_twords; ++wi) {
-                uint64_t bits = sm.tbits[wi];
-                while (bits) {
-                    int b0 = __builtin_ctzll(bits);
-                    bits &= bits - 1;
-                    int i = (wi << 6) + b0;
-                    if (i >= sm.arr_len) break;
-                    int64_t pos = sm.arr_beg + i;
-                    if (pos < 0 || pos >= w->chr_len) continue;
-                    char ref_ch = w->chr_seq[pos];
-                    if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-                    if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-                    int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
-                                                        &sm.arr[i], pos, ref_ch);
-                    if (smask == 0) continue;
-                    emit_site(w, cfg, hdr, fp, tid, (int)pos, ref_ch, &sm.arr[i],
-                              emit_plus && (smask & 1), emit_minus && (smask & 2));
-                }
-            }
-        }
-    } else {
-        site_ord *ord = (site_ord *)malloc((size_t)(sm.n ? sm.n : 1) * sizeof(*ord));
-        for (int i = 0; i < sm.n; ++i) { ord[i].pos = sm.spos[i]; ord[i].idx = i; }
-        qsort(ord, (size_t)sm.n, sizeof(*ord), cmp_site_ord);
-        for (int i = 0; i < sm.n; ++i) {
-            int64_t pos = ord[i].pos;
-            if (pos < 0 || pos >= w->chr_len) continue;
-            char ref_ch = w->chr_seq[pos];
-            if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-            if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-            int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
-                                                &sm.st[ord[i].idx], pos, ref_ch);
-            if (smask == 0) continue;
-            emit_site(w, cfg, hdr, fp, tid, (int)pos, ref_ch, &sm.st[ord[i].idx],
-                      emit_plus && (smask & 1), emit_minus && (smask & 2));
-        }
-        free(ord);
-    }
+    sm_flush_to(&sm, w, cfg, hdr, fp, tid, end, emit_plus, emit_minus);
 
     /* cleanup */
     for (khint_t k = kh_begin(qnids); k != kh_end(qnids); ++k)
@@ -1551,7 +1671,7 @@ static region_t *build_regions(bam_hdr_t *hdr, int threads, const char *region, 
         }
         long span = en - st;
         long bin_size = (nt_use > 1 && span >= 4096) ? (span / (4L * nt_use)) : span;
-        if (bin_size > 500000L) bin_size = 500000L;
+        if (bin_size > 2000000L) bin_size = 2000000L;
         if (bin_size < 1) bin_size = 1;
         if (span == 0) {
             regs = (region_t *)malloc(sizeof(region_t));
@@ -1568,7 +1688,7 @@ static region_t *build_regions(bam_hdr_t *hdr, int threads, const char *region, 
     long total = 0; int nt = hdr->n_targets;
     for (int i = 0; i < nt; ++i) total += hdr->target_len[i];
     long bin_size = total / (4L * nt_use);
-    if (bin_size > 500000L) bin_size = 500000L;
+    if (bin_size > 2000000L) bin_size = 2000000L;
     if (bin_size < 1) bin_size = 1;
     for (int i = 0; i < nt; ++i) {
         long len = hdr->target_len[i];

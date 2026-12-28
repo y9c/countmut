@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-28
+
+### Performance
+- **L2-resident sweep-line ring buffer for `read-walk`.**  Replaced the per-bin
+  dense array (`bin_size * 192 B`) with a fixed 2048-slot (384 KB/worker)
+  sliding ring buffer + 64-bit occupancy bitset and lazy overflow hash for
+  huge-intron splices (`> 2 kb`), reused across all bins.  Eliminates the
+  ~730 MiB peak RSS spike on large BAMs (cutting read-walk RSS to match pileup)
+  while keeping working memory inside L2 cache.
+- **Periodic overlap & qname GC on the sweep frontier.**  Flushes finalized
+  `fovl` / `posq` entries and clears `qnids` as `b->core.pos` advances,
+  bounding overlap metadata memory on deep/long contigs.
+- **Batch per-base `-e` evaluation (`cm_expr_route_span`).**  Evaluates
+  per-base `-e` expressions across an entire CIGAR `M/=/X` span in a single
+  call with hoisted read-level loads for both solo and overlapping-mate paths.
+
 ## [0.3.5] - 2026-12-28
 
 ### Fixed
