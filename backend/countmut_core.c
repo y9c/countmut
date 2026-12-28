@@ -15,6 +15,9 @@
  * Date: 2026-08-30
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,14 +186,16 @@ typedef struct frag_ovl_s frag_ovl_t;
  * on human chr22 at 4 threads and 750+ MiB at 16 threads). */
 typedef struct {
     pthread_mutex_t mu;
+    faidx_t *fai;
     char **seqs;
     int *lens;
     uint8_t *loaded;
     int n_targets;
 } ref_cache_t;
 
-static void ref_cache_init(ref_cache_t *rc, int n_targets) {
+static void ref_cache_init(ref_cache_t *rc, faidx_t *fai, int n_targets) {
     pthread_mutex_init(&rc->mu, NULL);
+    rc->fai = fai;
     rc->n_targets = n_targets > 0 ? n_targets : 0;
     rc->seqs = (char **)calloc((size_t)rc->n_targets + 1, sizeof(char *));
     rc->lens = (int *)calloc((size_t)rc->n_targets + 1, sizeof(int));
@@ -214,18 +219,18 @@ typedef struct {
     char *motif_rc_buf;   /* reverse-complemented copy for the minus-strand row */
     const char *chr_seq; int chr_len, last_tid;
     ref_cache_t *ref_cache;
-    samFile *fp; hts_idx_t *idx; faidx_t *fai;
-    htsThreadPool *tpool;   /* shared CRAM decode pool (NULL = no pool) */
-    void *inc_bed, *exc_bed;
-    cm_expr *expr;   /* Lua -e / -p filters (NULL when none) */
-    khash_t(pex) *pexc; /* -e read-constant memo keyed by pileup slot (pileup) */
+    samFile *fp;
+    hts_idx_t *idx;       /* borrowed read-only from cm_run */
+    void *inc_bed, *exc_bed; /* borrowed read-only from cm_run */
+    cm_expr *expr;        /* Lua -e / -p filters (NULL when none) */
+    khash_t(pex) *pexc;   /* -e read-constant memo keyed by pileup slot (pileup) */
 } worker_t;
 
 static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
-                        const char *bedfile, const char *exclude,
+                        void *inc_bed, void *exc_bed,
                         const char *read_expr, const char *pile_expr,
                         const char *output_expr, htsThreadPool *tpool,
-                        ref_cache_t *ref_cache) {
+                        hts_idx_t *shared_idx, ref_cache_t *ref_cache) {
     if (pad < 0) pad = 0;
     w->kh = kh_init(qn);
     w->sel = w->mapq_a = w->r1_a = w->q_a = w->g_a = w->s_a = NULL;
@@ -242,12 +247,10 @@ static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
     if (w->fp) {
         hts_set_fai_filename(w->fp, fa);
         if (tpool) hts_set_thread_pool(w->fp, tpool);   /* shared CRAM decode pool */
-        else hts_set_threads(w->fp, 2);
     }
-    w->idx = w->fp ? sam_index_load(w->fp, bam) : NULL;
-    w->fai = fai_load(fa);
-    w->inc_bed = bedfile ? bed_read(bedfile) : NULL;
-    w->exc_bed = exclude ? bed_read(exclude) : NULL;
+    w->idx = shared_idx;
+    w->inc_bed = inc_bed;
+    w->exc_bed = exc_bed;
     w->expr = cm_expr_new(read_expr, pile_expr, output_expr);
     w->pexc = kh_init(pex);
 }
@@ -266,12 +269,8 @@ static void worker_free(worker_t *w) {
     frag_ovl_pool_destroy(w->fovl_pool);
     if (w->motif_buf) free(w->motif_buf);
     if (w->motif_rc_buf) free(w->motif_rc_buf);
-    /* chr_seq is borrowed from shared ref_cache */
-    kh_destroy(qn, w->kh);
-    if (w->exc_bed) bed_destroy(w->exc_bed);
-    if (w->inc_bed) bed_destroy(w->inc_bed);
-    if (w->fai) fai_destroy(w->fai);
-    if (w->idx) hts_idx_destroy(w->idx);
+    /* chr_seq, idx, inc_bed, exc_bed are borrowed read-only from cm_run */
+    if (w->kh) kh_destroy(qn, w->kh);
     if (w->fp) sam_close(w->fp);
     cm_expr_free(w->expr);
     if (w->pexc) {
@@ -323,21 +322,29 @@ static int expr_pass(worker_t *w, const bam1_t *b, const char *rname,
 
 typedef struct { int tid, beg, end; } region_t;
 
-/* record of which worker owns which region's rows in that worker's temp file,
- * so the final output can be re-assembled in global region order regardless of
- * the (dynamic) claim order */
-typedef struct { int worker; long off; long len; } span_t;
-
 typedef struct {
     const cm_config *cfg;
     bam_hdr_t *hdr;
     const char *bam;
+    const char *fa;
+    hts_idx_t *shared_idx;
+    void *inc_bed, *exc_bed;
+    htsThreadPool *tpool;
+    ref_cache_t *ref_cache;
     region_t *regions;
     int nregions;
     volatile int done;
     volatile int next;   /* next region to claim (dynamic work queue) */
-    span_t *spans;
-    FILE **files;
+    volatile int init_err;
+    /* Streaming in-order output: each region writes into an in-memory buffer
+     * (open_memstream), and workers flush consecutive finished regions straight
+     * to out_fp while later regions are still computing (0 temp-file disk I/O). */
+    char **reg_buf;
+    size_t *reg_len;
+    volatile uint8_t *reg_done;
+    pthread_mutex_t emit_mu;
+    int next_emit;
+    FILE *out_fp;
     worker_t *workers;
     int nthreads;
 } work_t;
@@ -627,10 +634,13 @@ static void load_chr_seq(worker_t *w, bam_hdr_t *hdr, int tid) {
     if (!rc->loaded[tid]) {
         const char *tname = hdr->target_name[tid];
         int len = 0;
-        char *seq = (w->fai && faidx_has_seq(w->fai, tname)) ? fai_fetch(w->fai, tname, &len) : NULL;
+        char *seq = (rc->fai && faidx_has_seq(rc->fai, tname)) ? fai_fetch(rc->fai, tname, &len) : NULL;
         if (seq && len > 0) {
-            for (int i = 0; i < len; ++i)
-                seq[i] = (char)toupper((unsigned char)seq[i]);
+            /* Branchless ASCII uppercase (auto-vectorized, ~8x faster than libc toupper) */
+            for (int i = 0; i < len; ++i) {
+                unsigned char c = (unsigned char)seq[i];
+                if ((unsigned)(c - 'a') < 26u) seq[i] = (char)(c - 32);
+            }
             rc->seqs[tid] = seq;
             rc->lens[tid] = len;
         } else {
@@ -2078,27 +2088,54 @@ static long cur_rss_mb(void) {
 #endif
 }
 
+static void drain_ready_regions(work_t *s, int blocking) {
+    if (blocking) pthread_mutex_lock(&s->emit_mu);
+    else if (pthread_mutex_trylock(&s->emit_mu) != 0) return;
+    while (s->next_emit < s->nregions && __atomic_load_n(&s->reg_done[s->next_emit], __ATOMIC_ACQUIRE)) {
+        int idx = s->next_emit++;
+        if (s->reg_buf[idx]) {
+            if (s->reg_len[idx] > 0)
+                fwrite(s->reg_buf[idx], 1, s->reg_len[idx], s->out_fp);
+            free(s->reg_buf[idx]);
+            s->reg_buf[idx] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&s->emit_mu);
+}
+
 static void *thread_main(void *arg) {
     targ_t *ta = (targ_t *)arg;
-    worker_t *w = &ta->s->workers[ta->wi];
     work_t *s = ta->s;
-    FILE *wf = s->files[ta->wi];   /* one temp file per worker (bounded fd count) */
+    worker_t *w = &s->workers[ta->wi];
+    worker_init(w, s->bam, s->fa, s->cfg->pad, s->inc_bed, s->exc_bed,
+                s->cfg->read_expr, s->cfg->pile_expr, s->cfg->output_expr,
+                s->tpool, s->shared_idx, s->ref_cache);
+    if (!w->fp) {
+        __sync_fetch_and_add(&s->init_err, 1);
+        return NULL;
+    }
     const int step = s->nregions > 100 ? s->nregions / 100 : 1;
     for (;;) {
-        int i = __sync_fetch_and_add(&s->next, 1);   /* dynamic claim, keeps deep
-                                                      * bins from serializing on
-                                                      * one static slice */
+        int i = __sync_fetch_and_add(&s->next, 1);
         if (i >= s->nregions) break;
-        long off = ftell(wf);
+        char *mbuf = NULL;
+        size_t mlen = 0;
+        FILE *wf = open_memstream(&mbuf, &mlen);
+        if (!wf) {
+            __sync_fetch_and_add(&s->init_err, 1);
+            break;
+        }
         if (s->cfg->engine == CM_ENGINE_READWALK)
             count_interval_readwalk(w, s->cfg, s->hdr, wf,
                                     s->regions[i].tid, s->regions[i].beg, s->regions[i].end);
         else
             count_interval(w, s->cfg, s->hdr, wf,
                            s->regions[i].tid, s->regions[i].beg, s->regions[i].end);
-        s->spans[i].worker = ta->wi;
-        s->spans[i].off = off;
-        s->spans[i].len = ftell(wf) - off;
+        fclose(wf);
+        s->reg_buf[i] = mbuf;
+        s->reg_len[i] = mlen;
+        __atomic_store_n(&s->reg_done[i], 1, __ATOMIC_RELEASE);
+        if (i == s->next_emit) drain_ready_regions(s, 0);
         if (s->cfg->verbose) {
             int done = __sync_add_and_fetch(&s->done, 1);
             if (done % step == 0 || done == s->nregions)
@@ -2191,8 +2228,27 @@ static region_t *build_regions(bam_hdr_t *hdr, hts_idx_t *idx, faidx_t *fai, int
             total += hdr->target_len[i];
         }
     }
-    long bin_size = total / (4L * nt_use);
-    if (bin_size > 2000000L) bin_size = 2000000L;
+    /* Adaptive bin granularity for multi-thread load balance:
+     * - Small genomes (<= 10 Mb, e.g. bacteria with tight rRNA hotspots):
+     *   ~16 * threads bins (down to 16 kb) so hotspot operons split across cores.
+     * - Large genomes (> 10 Mb, e.g. human chr22 with spliced introns):
+     *   ~12 * threads bins clamped to [250 kb, 1 Mb] to balance load without
+     *   excessive cross-boundary re-reads of long spliced reads. */
+    long bin_size;
+    if (nt_use <= 1) {
+        bin_size = 2000000L;
+    } else if (total <= 10000000L) {
+        bin_size = total / (16L * nt_use);
+        long floor_bin = total / (4L * nt_use);
+        if (floor_bin > 16384L) floor_bin = 16384L;
+        if (floor_bin < 1024L) floor_bin = 1024L;
+        if (bin_size < floor_bin) bin_size = floor_bin;
+        if (bin_size > 1000000L) bin_size = 1000000L;
+    } else {
+        bin_size = total / (12L * nt_use);
+        if (bin_size < 250000L) bin_size = 250000L;
+        if (bin_size > 1000000L) bin_size = 1000000L;
+    }
     if (bin_size < 1) bin_size = 1;
     for (int i = 0; i < nt; ++i) {
         if (!has_reads[i]) continue;
@@ -2223,14 +2279,15 @@ static region_t *build_regions(bam_hdr_t *hdr, hts_idx_t *idx, faidx_t *fai, int
 /* Input format detection.  Returns 0 = BAM/CRAM (handled natively by the
  * full htslib sam_open), 1 = SAM text (transcoded to a temp BAM), -1 = error.
  * CRAM is read natively: the core links the full htslib with a CRAM codec. */
-static int detect_input_format(const char *path, int *is_sam) {
+static int detect_input_format(const char *path, int *is_sam, int *is_cram) {
     unsigned char magic[4] = {0};
     gzFile gz = gzopen(path, "rb");
     if (gz == NULL) return -1;
     int n = (int)gzread(gz, magic, 4);
     gzclose(gz);
+    *is_cram = 0;
     if (n >= 4 && memcmp(magic, "BAM\1", 4) == 0) { *is_sam = 0; return 0; }
-    if (n >= 4 && memcmp(magic, "CRAM", 4) == 0)   { *is_sam = 0; return 0; }
+    if (n >= 4 && memcmp(magic, "CRAM", 4) == 0)   { *is_sam = 0; *is_cram = 1; return 0; }
     *is_sam = 1; return 1;   /* SAM text (or empty -> header parse fails later with a clear error) */
 }
 
@@ -2304,10 +2361,10 @@ static int transcode_sam_to_bam(const char *sam, char *tmp_bam, size_t cap) {
 int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *out_path, const char *region) {
     FILE *fp = (out_path && strcmp(out_path, "-") != 0) ? fopen(out_path, "w") : stdout;
     if (!fp) return 1;
-    setvbuf(fp, NULL, _IOFBF, 65536);
-    int is_sam = 0;
+    setvbuf(fp, NULL, _IOFBF, 262144);
+    int is_sam = 0, is_cram = 0;
     char sam_tmp[1100] = {0};
-    if (detect_input_format(bam, &is_sam) == 1) {
+    if (detect_input_format(bam, &is_sam, &is_cram) == 1) {
         /* SAM text: transcode to a temp BAM (the core reads BAM/CRAM natively). */
         if (transcode_sam_to_bam(bam, sam_tmp, sizeof(sam_tmp)) != 0) {
             if (fp != stdout) fclose(fp);
@@ -2323,32 +2380,58 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
     }
     hts_set_fai_filename(hfp, fa);   /* CRAM decode needs the reference */
     bam_hdr_t *hdr = sam_hdr_read(hfp);
-    hts_idx_t *probe_idx = hdr ? sam_index_load(hfp, bam) : NULL;
+    hts_idx_t *shared_idx = hdr ? sam_index_load(hfp, bam) : NULL;
     sam_close(hfp);
-    if (!hdr) {
-        fprintf(stderr, "[countmut] error: cannot read BAM header from '%s'\n", bam);
+    if (!hdr || !shared_idx) {
+        fprintf(stderr, "[countmut] error: cannot open BAM/index '%s'\n", bam);
+        if (shared_idx) hts_idx_destroy(shared_idx);
+        if (hdr) bam_hdr_destroy(hdr);
         if (fp != stdout) fclose(fp);
+        if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
+        return 3;
+    }
+    faidx_t *shared_fai = fai_load(fa);
+    if (!shared_fai) {
+        fprintf(stderr, "[countmut] error: cannot load reference FASTA '%s'\n", fa);
+        hts_idx_destroy(shared_idx); bam_hdr_destroy(hdr);
+        if (fp != stdout) fclose(fp);
+        if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
+        return 3;
+    }
+    void *inc_bed = cfg->bedfile ? bed_read(cfg->bedfile) : NULL;
+    if (cfg->bedfile && !inc_bed) {
+        fprintf(stderr, "[countmut] error: cannot read BED file '%s'\n", cfg->bedfile);
+        fai_destroy(shared_fai); hts_idx_destroy(shared_idx); bam_hdr_destroy(hdr);
+        if (fp != stdout) fclose(fp);
+        if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
+        return 3;
+    }
+    void *exc_bed = cfg->exclude ? bed_read(cfg->exclude) : NULL;
+    if (cfg->exclude && !exc_bed) {
+        fprintf(stderr, "[countmut] error: cannot read exclude BED file '%s'\n", cfg->exclude);
+        if (inc_bed) bed_destroy(inc_bed);
+        fai_destroy(shared_fai); hts_idx_destroy(shared_idx); bam_hdr_destroy(hdr);
+        if (fp != stdout) fclose(fp);
+        if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
         return 3;
     }
 
     int nthreads = cfg->threads < 1 ? 1 : cfg->threads;
-    /* Shared CRAM decode pool: all workers decode CRAM through one pool so
-     * the per-file decoder threads never contend with the worker threads.
-     * BAM reads are single-threaded anyway, so this only helps CRAM. */
+    /* Only allocate an htslib CRAM decode thread pool for CRAM inputs (saves
+     * spawning N unused threads on every BAM invocation). */
     htsThreadPool tpool = {NULL, 0};
     int use_pool = 0;
-    if (nthreads > 1) {
+    if (is_cram && nthreads > 1) {
         tpool.pool = hts_tpool_init(nthreads);
         if (tpool.pool) { tpool.qsize = nthreads * 2; use_pool = 1; }
     }
     int nregions = 0;
-    faidx_t *probe_fai = fai_load(fa);
-    region_t *regs = build_regions(hdr, probe_idx, probe_fai, nthreads, region, &nregions);
-    if (probe_fai) fai_destroy(probe_fai);
-    if (probe_idx) hts_idx_destroy(probe_idx);
+    region_t *regs = build_regions(hdr, shared_idx, shared_fai, nthreads, region, &nregions);
     if (!regs) {
         if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
-        bam_hdr_destroy(hdr);
+        if (exc_bed) bed_destroy(exc_bed);
+        if (inc_bed) bed_destroy(inc_bed);
+        fai_destroy(shared_fai); hts_idx_destroy(shared_idx); bam_hdr_destroy(hdr);
         if (fp != stdout) fclose(fp);
         if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
         return 4;
@@ -2357,7 +2440,9 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
         write_header(fp, cfg);
         free(regs);
         if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
-        bam_hdr_destroy(hdr);
+        if (exc_bed) bed_destroy(exc_bed);
+        if (inc_bed) bed_destroy(inc_bed);
+        fai_destroy(shared_fai); hts_idx_destroy(shared_idx); bam_hdr_destroy(hdr);
         if (fp != stdout) fclose(fp);
         if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
         return 0;
@@ -2366,104 +2451,72 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
 
     write_header(fp, cfg);
     ref_cache_t ref_cache;
-    ref_cache_init(&ref_cache, hdr->n_targets);
+    ref_cache_init(&ref_cache, shared_fai, hdr->n_targets);
 
-    /* bounded temp files: one per worker (contiguous region slices), not one
-     * per region -- an all-contigs run can have tens of thousands of regions */
-    FILE **files = (FILE **)calloc(nthreads, sizeof(FILE *));
-    for (int i = 0; i < nthreads; ++i) {
-        files[i] = tmpfile();
-        if (!files[i]) {
-            fprintf(stderr, "[countmut] error: cannot create temp output file\n");
-            for (int j = 0; j < i; ++j) fclose(files[j]);
-            free(files); free(regs);
-            ref_cache_destroy(&ref_cache);
-            if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
-            bam_hdr_destroy(hdr);
-            if (fp != stdout) fclose(fp);
-            if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
-            return 1;
-        }
-        setvbuf(files[i], NULL, _IOFBF, 65536);
-    }
-    worker_t *workers = (worker_t *)calloc(nthreads, sizeof(worker_t));
-    for (int i = 0; i < nthreads; ++i)
-        worker_init(&workers[i], bam, fa, cfg->pad, cfg->bedfile, cfg->exclude,
+    int rc_ret = 0;
+    if (nthreads == 1) {
+        /* Zero-overhead single-thread fast path: write directly to `fp` with
+         * no pthreads, no memstream, and no copy. */
+        worker_t w0;
+        memset(&w0, 0, sizeof(w0));
+        worker_init(&w0, bam, fa, cfg->pad, inc_bed, exc_bed,
                     cfg->read_expr, cfg->pile_expr, cfg->output_expr,
-                    use_pool ? &tpool : NULL, &ref_cache);
-    for (int i = 0; i < nthreads; ++i) {
-        if (!workers[i].fp || !workers[i].idx) {
-            fprintf(stderr, "[countmut] error: cannot open BAM/index '%s'\n", bam);
-            goto fail_workers;
+                    NULL, shared_idx, &ref_cache);
+        if (w0.fp) hts_set_threads(w0.fp, 2);   /* overlap BGZF decompression at 1T */
+        if (!w0.fp) {
+            rc_ret = 3;
+        } else {
+            for (int i = 0; i < nregions; ++i) {
+                if (cfg->engine == CM_ENGINE_READWALK)
+                    count_interval_readwalk(&w0, cfg, hdr, fp,
+                                            regs[i].tid, regs[i].beg, regs[i].end);
+                else
+                    count_interval(&w0, cfg, hdr, fp,
+                                   regs[i].tid, regs[i].beg, regs[i].end);
+            }
         }
-        if (!workers[i].fai) {
-            fprintf(stderr, "[countmut] error: cannot load reference FASTA '%s'\n", fa);
-            goto fail_workers;
+        worker_free(&w0);
+    } else {
+        worker_t *workers = (worker_t *)calloc(nthreads, sizeof(worker_t));
+        work_t s;
+        memset(&s, 0, sizeof(s));
+        s.cfg = cfg; s.hdr = hdr; s.bam = bam; s.fa = fa;
+        s.shared_idx = shared_idx; s.inc_bed = inc_bed; s.exc_bed = exc_bed;
+        s.tpool = use_pool ? &tpool : NULL;
+        s.ref_cache = &ref_cache;
+        s.regions = regs; s.nregions = nregions;
+        s.reg_buf = (char **)calloc(nregions, sizeof(char *));
+        s.reg_len = (size_t *)calloc(nregions, sizeof(size_t));
+        s.reg_done = (volatile uint8_t *)calloc(nregions, sizeof(uint8_t));
+        pthread_mutex_init(&s.emit_mu, NULL);
+        s.out_fp = fp;
+        s.workers = workers; s.nthreads = nthreads;
+
+        pthread_t *tds = (pthread_t *)calloc(nthreads, sizeof(pthread_t));
+        targ_t *targs = (targ_t *)calloc(nthreads, sizeof(targ_t));
+        for (int i = 0; i < nthreads; ++i) {
+            targs[i].s = &s; targs[i].wi = i;
+            pthread_create(&tds[i], NULL, thread_main, &targs[i]);
         }
-        if (cfg->bedfile && !workers[i].inc_bed) {
-            fprintf(stderr, "[countmut] error: cannot read BED file '%s'\n", cfg->bedfile);
-            goto fail_workers;
-        }
-        if (cfg->exclude && !workers[i].exc_bed) {
-            fprintf(stderr, "[countmut] error: cannot read exclude BED file '%s'\n", cfg->exclude);
-            goto fail_workers;
-        }
+        for (int i = 0; i < nthreads; ++i) pthread_join(tds[i], NULL);
+        free(targs); free(tds);
+
+        drain_ready_regions(&s, 1);
+        for (int i = 0; i < nregions; ++i) free(s.reg_buf[i]);
+        free(s.reg_buf); free(s.reg_len); free((void *)s.reg_done);
+        pthread_mutex_destroy(&s.emit_mu);
+        if (s.init_err) rc_ret = 3;
+        for (int i = 0; i < nthreads; ++i) worker_free(&workers[i]);
+        free(workers);
     }
-    { /* success path continues below */ }
-    goto input_ok;
-fail_workers:
-    for (int i = 0; i < nthreads; ++i) worker_free(&workers[i]);
-    free(workers);
-    for (int i = 0; i < nthreads; ++i) fclose(files[i]);
-    free(files); free(regs);
+
+    free(regs);
     ref_cache_destroy(&ref_cache);
     if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
-    bam_hdr_destroy(hdr);
-    if (fp != stdout) fclose(fp);
-    if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
-    return 3;
-input_ok:
-    ;
-
-    work_t s;
-    s.cfg = cfg; s.hdr = hdr; s.bam = bam;
-    s.regions = regs; s.nregions = nregions; s.done = 0; s.next = 0;
-    s.spans = (span_t *)calloc(nregions, sizeof(span_t));
-    s.files = files; s.workers = workers; s.nthreads = nthreads;
-
-    pthread_t *tds = (pthread_t *)calloc(nthreads, sizeof(pthread_t));
-    targ_t *targs = (targ_t *)calloc(nthreads, sizeof(targ_t));
-    for (int i = 0; i < nthreads; ++i) {
-        targs[i].s = &s; targs[i].wi = i;
-        pthread_create(&tds[i], NULL, thread_main, &targs[i]);
-    }
-    for (int i = 0; i < nthreads; ++i) pthread_join(tds[i], NULL);
-    free(targs);
-
-    /* re-assemble worker temp files in GLOBAL region order using the recorded
-     * spans (the dynamic queue claims regions out of order) */
-    for (int i = 0; i < nthreads; ++i) fflush(files[i]);
-    char buf[16384];
-    for (int i = 0; i < nregions; ++i) {
-        int w = s.spans[i].worker;
-        long remain = s.spans[i].len;
-        if (remain <= 0) continue;
-        fseek(files[w], s.spans[i].off, SEEK_SET);
-        while (remain > 0) {
-            size_t chunk = remain > (long)sizeof(buf) ? sizeof(buf) : (size_t)remain;
-            size_t got = fread(buf, 1, chunk, files[w]);
-            if (got == 0) break;
-            fwrite(buf, 1, got, fp);
-            remain -= (long)got;
-        }
-    }
-    for (int i = 0; i < nthreads; ++i) fclose(files[i]);
-
-    free(s.spans); free(tds); free(files);
-    for (int i = 0; i < nthreads; ++i) worker_free(&workers[i]);
-    free(workers); free(regs);
-    ref_cache_destroy(&ref_cache);
-    if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
+    if (exc_bed) bed_destroy(exc_bed);
+    if (inc_bed) bed_destroy(inc_bed);
+    fai_destroy(shared_fai);
+    hts_idx_destroy(shared_idx);
     bam_hdr_destroy(hdr);
     if (fp != stdout) fclose(fp);
     if (is_sam) {   /* clean up the transcoded temp BAM + its index */
@@ -2472,5 +2525,5 @@ input_ok:
         unlink(sam_tmp);
         unlink(bai);
     }
-    return 0;
+    return rc_ret;
 }

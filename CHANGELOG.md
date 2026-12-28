@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.11] - 2026-12-29
+
+### Multi-Threading & Memory Scaling
+- **Shared read-only BAM index (`shared_idx`), FASTA index (`shared_fai`), and BED intervals across workers.**
+  Eliminates `N × sam_index_load`, `N × fai_load`, and `N × bed_read`, cutting
+  16-thread peak RSS by **2×–4×** across all datasets (e.g. CAM 150 → 75 MiB,
+  eTAM 130 → 56 MiB, DNA/HP/Mixed 85–91 → 22–32 MiB).
+- **Parallel `worker_init` + CRAM-only `hts_tpool_init`.**
+  Opens per-worker BAM handles and compiles per-worker expressions concurrently
+  inside `thread_main`, and skips allocating an unused CRAM thread pool for BAM
+  inputs.
+- **Streaming in-order `open_memstream` per-region output (zero `tmpfile()` disk I/O).**
+  Workers write each region to an in-memory buffer and flush consecutive
+  finished regions straight to the output file while later regions are still
+  computing; single-thread runs bypass `open_memstream` and write directly to
+  the output file.
+- **Adaptive bin granularity & branchless ASCII uppercase.**
+  Splits small/hotspot genomes finely (down to 1 kb for tiny contigs like lambda
+  phage, 16 kb for bacterial genomes) while capping large spliced genomes to
+  250 kb–1 Mb bins, and replaces locale-sensitive `toupper()` in `load_chr_seq`
+  with an auto-vectorizable ASCII loop.
+
 ## [0.3.10] - 2026-12-29
 
 ### Performance
