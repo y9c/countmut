@@ -107,12 +107,16 @@ def _build_cmd(
         cmd += ["--output-expr", ecfg.output_expr]
     if ecfg.fmt_header:
         cmd += ["--fmt-header", ecfg.fmt_header]
-    if ecfg.motif_pad:
+    if ecfg.motif_pad is not None:
         cmd += ["--motif-pad", str(ecfg.motif_pad)]
     if ecfg.target_base:
         cmd += ["--target-base", ecfg.target_base]
     if ecfg.region:
         cmd += ["--region", ecfg.region]
+    if ecfg.bedfile:
+        cmd += ["--bedfile", ecfg.bedfile]
+    if ecfg.exclude:
+        cmd += ["--exclude", ecfg.exclude]
     if ecfg.vcf:
         cmd.append("--vcf")
     # --min-depth / --min-allele-support are expressed via -p (depth >= N, g >= N)
@@ -124,14 +128,46 @@ def _build_cmd(
 # ---------------------------------------------------------------------------
 # public entry point
 # ---------------------------------------------------------------------------
-def _forward_stderr(stream) -> None:
+def _forward_stderr(stream, sink: list[str]) -> None:
     """Forward a child process' stderr lines to our stderr (--verbose)."""
     try:
         for line in stream:
+            sink.append(line)
             sys.stderr.write(line)
             sys.stderr.flush()
     except (ValueError, OSError):
         pass
+
+
+def _ensure_alignment_index(samfile: str) -> None:
+    """Ensure a BAM/CRAM index exists; skip SAM (C core auto-transcodes SAM)."""
+    lower = samfile.lower()
+    if lower.endswith((".sam", ".sam.gz")):
+        return
+    if lower.endswith(".cram"):
+        crai_candidates = (samfile + ".crai", samfile[:-5] + ".crai")
+        if not any(os.path.exists(p) for p in crai_candidates):
+            import pysam
+
+            pysam.index(samfile)
+        return
+    bai_candidates = [samfile + ".bai", samfile + ".csi"]
+    if lower.endswith(".bam"):
+        bai_candidates.append(samfile[:-4] + ".bai")
+        bai_candidates.append(samfile[:-4] + ".csi")
+    if not any(os.path.exists(p) for p in bai_candidates):
+        import pysam
+
+        pysam.index(samfile)
+
+
+def _count_data_rows(lines_iter, ecfg: EngineConfig) -> int:
+    """Count data rows accurately across composition, VCF, and custom templates."""
+    if ecfg.vcf:
+        return sum(1 for ln in lines_iter if ln and not ln.startswith("#"))
+    total = sum(1 for _ in lines_iter)
+    has_header = (not ecfg.output_expr) or bool(ecfg.fmt_header)
+    return max(0, total - (1 if has_header else 0))
 
 
 def run_backend(
@@ -153,10 +189,7 @@ def run_backend(
     ecfg = ecfg or EngineConfig()
 
     # ensure indices exist
-    if not os.path.exists(samfile + ".bai"):
-        import pysam
-
-        pysam.index(samfile)
+    _ensure_alignment_index(samfile)
     if not os.path.exists(reference + ".fai"):
         import pysam
 
@@ -180,6 +213,7 @@ def run_backend(
     )
     start = time.time()
     stdout = ""
+    stderr_text = ""
     if ecfg.verbose:
         # stream the C core's stderr (progress) to our stderr in real time
         proc = subprocess.Popen(
@@ -187,39 +221,46 @@ def run_backend(
         )
         import threading
 
-        fwd = threading.Thread(target=_forward_stderr, args=(proc.stderr,), daemon=True)
+        stderr_lines: list[str] = []
+        fwd = threading.Thread(
+            target=_forward_stderr, args=(proc.stderr, stderr_lines), daemon=True
+        )
         fwd.start()
         out, _ = proc.communicate()
         fwd.join(timeout=2)
         stdout = out or ""
+        stderr_text = "".join(stderr_lines)
     else:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         stdout = proc.stdout
+        stderr_text = proc.stderr or ""
     elapsed = time.time() - start
 
-    if output is None and proc.returncode == 0:
+    if proc.returncode != 0:
+        if not ecfg.verbose and stderr_text:
+            sys.stderr.write(f"[countmut] backend error: {stderr_text}\n")
+        return {
+            "backend": "c",
+            "success": False,
+            "error": stderr_text.strip() or f"exit code {proc.returncode}",
+            "total_sites": 0,
+            "total_depth": 0,
+            "elapsed": elapsed,
+            "output": output,
+        }
+
+    if output is None:
         # stream the TSV from stdout
         sys.stdout.write(stdout)
         sys.stdout.flush()
 
     rows = 0
     if output:
-        with open(output) as fh:
-            rows = sum(1 for _ in fh) - 1
+        if os.path.exists(output):
+            with open(output) as fh:
+                rows = _count_data_rows(fh, ecfg)
     else:
-        rows = len(stdout.splitlines()) - 1
-
-    if proc.returncode != 0:
-        sys.stderr.write(f"[countmut] backend error: {proc.stderr}\n")
-        return {
-            "backend": "c",
-            "success": False,
-            "error": proc.stderr or "unknown",
-            "total_sites": rows,
-            "total_depth": rows,
-            "elapsed": elapsed,
-            "output": output,
-        }
+        rows = _count_data_rows(stdout.splitlines(), ecfg)
 
     return {
         "backend": "c",

@@ -234,3 +234,9 @@ backend/countmut_core
 backend/countmut_core.so
 # bundled binary placed into the package before building the wheel
 countmut/_core/
+
+# Vendored Lua build artifacts
+backend/lua/src/*.o
+backend/lua/src/liblua.a
+backend/lua/src/lua
+backend/lua/src/luac

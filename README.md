@@ -90,7 +90,9 @@ numbers.
 
 The full grammar is in
 [`docs/filter_grammar.md`](docs/filter_grammar.md), with an exhaustive
-reference in [`docs/expression_reference.md`](docs/expression_reference.md).
+reference in [`docs/expression_reference.md`](docs/expression_reference.md) and
+an interactive algorithm visualizer &amp; live expression playground in
+[`docs/index.html`](docs/index.html).
 
 ## Output format
 
@@ -117,7 +119,8 @@ default output is the per-strand `ref depth a c g t n` composition table
 Two BAM-walking strategies live in the C core and emit identical output, so
 the engine choice only affects speed (`--engine auto` uses the pileup walk for
 the per-position counting). The options are few: input/reference/output,
-`--region`, `--threads/-t`, `--engine`, `--strandless`, `--count-indels`,
+`--region`, `--bedfile/-b`, `--exclude/-x`, `--strand`, `--threads/-t`,
+`--engine`, `--strandless`, `--target-base`, `--count-indels`,
 `--vcf` (+ `--min-depth`/`--min-allele-support`), `-e`/`-p`, `--motif-pad`,
 and `--output-format`/`--fmt-header`.
 

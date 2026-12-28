@@ -14,8 +14,10 @@ this wrapper drives it and renders a rich summary.
 """
 
 import os
+import re
 import sys
 from importlib import metadata as importlib_metadata
+from pathlib import Path
 
 import rich.box
 import rich_click as click
@@ -26,10 +28,22 @@ from rich.table import Table
 from .backend import run_backend
 from .model import EngineConfig, FilterConfig, StrandConfig
 
-try:
-    __version__ = importlib_metadata.version("countmut")
-except importlib_metadata.PackageNotFoundError:  # pragma: no cover
-    __version__ = "0.2.2"
+
+def _resolve_version() -> str:
+    try:
+        return importlib_metadata.version("countmut")
+    except importlib_metadata.PackageNotFoundError:  # pragma: no cover
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        if pyproject.is_file():
+            m = re.search(
+                r'(?m)^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8")
+            )
+            if m:
+                return m.group(1)
+        return "unknown"
+
+
+__version__ = _resolve_version()
 
 click.rich_click.TEXT_MARKUP = "rich"
 click.rich_click.SHOW_ARGUMENTS = True
@@ -44,13 +58,15 @@ click.rich_click.OPTION_GROUPS = {
         {"name": "Input/Output", "options": ["--input", "--reference", "--output"]},
         {
             "name": "Mode & Engine",
-            "options": ["--engine", "--region", "--threads"],
+            "options": ["--engine", "--region", "--bedfile", "--exclude", "--strand", "--threads"],
         },
         {
             "name": "Base/Allele / Output Options",
             "options": [
                 "--output-format",
+                "--fmt-header",
                 "--motif-pad",
+                "--target-base",
                 "--strandless",
                 "--count-indels",
                 "--max-depth",
@@ -106,6 +122,27 @@ console = Console()
 )
 @click.option(
     "--region", type=str, default=None, help="Region, e.g. 'chr1:1000000-2000000'"
+)
+@click.option(
+    "-b",
+    "--bedfile",
+    type=click.Path(exists=True, path_type=str),
+    default=None,
+    help="Include-regions BED file (or 1-based position list)",
+)
+@click.option(
+    "-x",
+    "--exclude",
+    type=click.Path(exists=True, path_type=str),
+    default=None,
+    help="Exclude-regions BED file",
+)
+@click.option(
+    "--strand",
+    type=click.Choice(["both", "forward", "reverse"], case_sensitive=False),
+    default="both",
+    show_default=True,
+    help="Biological strand(s) to process",
 )
 @click.option(
     "-t", "--threads", type=int, default=None, help="Worker threads (default: auto)"
@@ -196,6 +233,9 @@ def main(
     output,
     engine,
     region,
+    bedfile,
+    exclude,
+    strand,
     threads,
     strandless,
     count_indels,
@@ -220,11 +260,13 @@ def main(
     fcfg = FilterConfig(
         max_depth=max_depth,
     )
-    scfg = StrandConfig(process="both", strandless=strandless)
+    scfg = StrandConfig(process=strand.lower(), strandless=strandless)
     ecfg = EngineConfig(
         engine=engine,
         threads=threads,
         region=region,
+        bedfile=bedfile,
+        exclude=exclude,
         count_indels=count_indels,
         strandless=strandless,
         vcf=vcf,
@@ -244,7 +286,7 @@ def main(
     config_table.add_row("Reference:", os.path.abspath(reference))
     config_table.add_row("Output:", os.path.abspath(output) if output else "(stdout)")
     config_table.add_row(
-        "Output:",
+        "Format:",
         "allele VCF" if vcf else ("custom template" if output_expr else "composition"),
     )
     config_table.add_row("Engine:", engine)

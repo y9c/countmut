@@ -23,14 +23,12 @@ def format_duration(sec: float) -> str:
     """
     if sec < 60:
         return f"{sec:.2f}s"
-    if sec < 3600:
-        minutes = int(sec // 60)
-        seconds = int(round(sec % 60))
+    total_sec = int(round(sec))
+    if total_sec < 3600:
+        minutes, seconds = divmod(total_sec, 60)
         return f"{minutes}m {seconds}s"
-    hours = int(sec // 3600)
-    rem = sec % 3600
-    minutes = int(rem // 60)
-    seconds = int(round(rem % 60))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
     return f"{hours}h {minutes}m {seconds}s"
 
 
@@ -74,7 +72,9 @@ def write_output(
     if not results:
         # If there are no results, write an empty file with headers
         if output_file:
-            os.makedirs(os.path.dirname(output_file), exist_ok=True)
+            parent = os.path.dirname(output_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             with open(output_file, "w") as out_f:
                 out_f.write("\t".join(get_output_headers(save_rest)) + "\n")
         else:
@@ -86,7 +86,9 @@ def write_output(
 
     if output_file:
         # Ensure output directory exists
-        os.makedirs(os.path.dirname(output_file), exist_ok=True)
+        parent = os.path.dirname(output_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
 
         with open(output_file, "w") as out_f:
             # Write header

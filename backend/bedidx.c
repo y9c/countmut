@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <zlib.h>
 
 #include "ksort.h"
@@ -43,7 +44,7 @@ int *bed_index_core(int n, uint64_t *a, int *n_idx)
 			for (j = beg; j <= end; ++j)
 				if (idx[j] < 0) idx[j] = i;
 		}
-		*n_idx = end + 1;
+		if (*n_idx < end + 1) *n_idx = end + 1;
 	}
 	return idx;
 }
@@ -65,11 +66,11 @@ void bed_index(void *_h)
 int bed_overlap_core(const bed_reglist_t *p, int beg, int end)
 {
 	int i, min_off;
-	if (p->n == 0) return 0;
-	min_off = (beg>>LIDX_SHIFT >= p->n)? p->idx[p->n-1] : p->idx[beg>>LIDX_SHIFT];
+	if (p->n == 0 || p->m == 0) return 0;
+	min_off = (beg>>LIDX_SHIFT >= p->m)? p->idx[p->m-1] : p->idx[beg>>LIDX_SHIFT];
 	if (min_off < 0) { // TODO: this block can be improved, but speed should not matter too much here
 		int n = beg>>LIDX_SHIFT;
-		if (n > p->n) n = p->n;
+		if (n > p->m) n = p->m;
 		for (i = n - 1; i >= 0; --i)
 			if (p->idx[i] >= 0) break;
 		min_off = i >= 0? p->idx[i] : 0;
@@ -101,7 +102,7 @@ void *bed_read(const char *fn)
 	kstring_t *str;
 	// read the list
 	fp = strcmp(fn, "-")? gzopen(fn, "r") : gzdopen(fileno(stdin), "r");
-	if (fp == 0) return 0;
+	if (fp == 0) { kh_destroy(reg, h); return 0; }
 	str = (kstring_t*)calloc(1, sizeof(kstring_t));
 	ks = ks_init(fp);
 	while (ks_getuntil(ks, 0, str, &dret) >= 0) { // read the chr name
@@ -116,10 +117,10 @@ void *bed_read(const char *fn)
 		}
 		p = &kh_val(h, k);
 		if (dret != '\n') { // if the lines has other characters
-			if (ks_getuntil(ks, 0, str, &dret) > 0 && isdigit(str->s[0])) {
+			if (ks_getuntil(ks, 0, str, &dret) > 0 && isdigit((unsigned char)str->s[0])) {
 				beg = atoi(str->s); // begin
 				if (dret != '\n') {
-					if (ks_getuntil(ks, 0, str, &dret) > 0 && isdigit(str->s[0])) {
+					if (ks_getuntil(ks, 0, str, &dret) > 0 && isdigit((unsigned char)str->s[0])) {
 						end = atoi(str->s); // end
 						if (end < beg) end = -1;
 					}

@@ -172,8 +172,8 @@ int main(int argc, char **argv) {
         case 1016: /* --mate-fix: overlap dedup is always enabled for correctness */ break;
         case 1012: cfg.count_indels = 1; break;
         case 1013: cfg.strandless = 1; break;
-        case 1014: cfg.max_depth = atoi(optarg); break;
-        case 1019: cfg.pad = atoi(optarg); break;
+        case 1014: cfg.max_depth = atoi(optarg); if (cfg.max_depth < 0) cfg.max_depth = 0; break;
+        case 1019: cfg.pad = atoi(optarg); if (cfg.pad < 0) cfg.pad = 0; break;
         default: usage(); return 1;
         }
     }

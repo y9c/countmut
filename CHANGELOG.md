@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-28
+
+### Fixed
+- **Read-walk overlap deduplication & multi-CIGAR correctness.**  Moved per-fragment
+  `fovl` lifecycle outside the CIGAR loop (preventing premature flush/free and
+  double counting on overlapping mates with indels/splices) and replaced the
+  length-based overlap heuristic with exact `bam_endpos()` reference-coordinate
+  classification (handling splices, deletions, soft-clips, F2R1 order, unequal
+  mate lengths, and supplementary alignments).
+- **Read-constant `-e` router in read-walk.**  Propagated the router category
+  slot (`0..3`) via `cm_expr_route()` instead of boolean `cm_expr_read()`.
+- **Insertion counting & indel filter parity.**  Counted insertions (`p->indel > 0`
+  / CIGAR `I`) identically in both pileup and read-walk, and aligned read-constant
+  `-e` filtering on deletions/ref-skips/insertions across both engines.
+- **Expression engine fixes (`countmut_expr.c`).**
+  - Stopped complementing `-e` `base` on reverse-strand reads (consistent with 0.3.3).
+  - Fixed `pile.*` dotted access (previously never populated), `exists([XX])` at
+    expression offset 0, `&&`/`||` without spaces, `flag.NAME` precedence,
+    `translate_regex` inside string literals, binary-safe `qual` with Phred 0,
+    `n5`/`n3` denominator, `round()` on negative numbers, `l_tag`/`l_exists`
+    1-char bounds, `build_output_chunk` identifier boundaries / `}}`, and
+    `cm_expr_output` NULL-safe table formatting.
+  - Replaced prefix-only `has_token` with exact `has_ident` so `baseq`/`refid`
+    no longer trigger unnecessary per-base sequence decoding or disable
+    read-constant memoization.
+- **Site filtering, region parsing, BED index & CLI/Python wrapper.**
+  - Applied `--target-base` in default composition mode; reverse-complemented
+    minus-strand `motif` for `-p`; evaluated `-p` on combined counts in
+    `--strandless`/allele modes.
+  - Supported `chr`, `chr:pos`, `chr:start-`, and comma-separated `--region`
+    specs with multi-threaded binning; capped bin size at 500 kb to prevent
+    dense-array OOM on large genomes.
+  - Fixed `bed_overlap_core` out-of-bounds read (`p->m` vs `p->n`) and surfaced
+    missing BED file errors instead of silently scanning all contigs.
+  - Fixed macOS `Makefile` (`RPATH`, `macosx` Lua target, `pkg-config htslib`
+    fallback), SAM/CRAM index handling and error/row counting in `backend.py`,
+    dynamic `__version__` resolution and `--strand`/`-b`/`-x` CLI options in
+    `cli.py`, `format_duration` / bare-filename `write_output` in `utils.py`,
+    and swapped `Yc`/`Zc` tags in `bam_tags.py`.
+
+### Performance
+- Expanded C bytecode fast path (`fast_expr` / `fast_pile`) to 16-byte stack
+  values with `dist5`/`dist3`, bitwise `&`/`|`, arithmetic `+`/`-`, and SAM
+  symbolic flag constants; added lazy global population for Lua `-p`/`-o`.
+- Added solo-read direct fast path in pileup (skipping per-column `qname`
+  hashing when no mate can overlap), lazy dense array + 64-bit occupancy bitset
+  for all modes in read-walk, branchless `nt16` LUT, and buffered integer
+  formatting in `emit_site()`.
+
+### Documentation
+- Added interactive algorithm visualizer (animated Pileup & Read-Walk) and
+  CSP-safe live `-e`/`-p`/`--output-format` grammar playground in `docs/index.html`.
+
 ## [0.3.4] - 2026-09-28
 
 ### Changed

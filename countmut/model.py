@@ -69,6 +69,8 @@ class EngineConfig:
     bin_size: int = 10_000
     threads: int | None = None
     region: str | None = None
+    bedfile: str | None = None  # include-regions BED (-b)
+    exclude: str | None = None  # exclude-regions BED (-x)
     # Lua filter expressions (evaluated inside the C core, pbr-style)
     read_expr: str | None = None  # -e read-level filter (per aligned base)
     pile_expr: str | None = None  # -p site-level filter (per site)

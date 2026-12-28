@@ -1,0 +1,1441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CountMut &mdash; Unified Strand-Aware Mutation Counter</title>
+<meta name="description" content="CountMut: ultra-fast C-backed strand-aware mutation counter with Pileup &amp; Read-Walk engines, C bytecode fast path, and samtools/Lua -e/-p/-o expressions.">
+<script>try{var t=localStorage.getItem('cm-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<style>
+:root {
+  --cm-primary: #0d9488;
+  --cm-primary-strong: #0f766e;
+  --cm-primary-deep: #115e59;
+  --cm-primary-bright: #14b8a6;
+  --cm-primary-ghost: rgba(13, 148, 136, 0.08);
+  --cm-primary-ghost-2: rgba(13, 148, 136, 0.16);
+  --cm-accent: #d97706;
+  --cm-accent-ghost: rgba(245, 158, 11, 0.14);
+  --cm-sky: #0284c7;
+  --cm-sky-ghost: rgba(56, 189, 248, 0.16);
+  --cm-rose: #e11d48;
+  --cm-rose-ghost: rgba(244, 63, 94, 0.12);
+  --cm-violet: #7c3aed;
+  --cm-violet-ghost: rgba(124, 58, 237, 0.12);
+
+  --cm-text: #1e293b;
+  --cm-heading: #0f172a;
+  --cm-muted: #5b6572;
+  --cm-faint: #94a3b8;
+  --cm-border: #e2e8f0;
+  --cm-border-strong: #cbd5e1;
+  --cm-bg: #ffffff;
+  --cm-bg-soft: #f8fafc;
+  --cm-surface: #ffffff;
+  --cm-raise: #f1f8f7;
+  --cm-code-bg: #f1f5f9;
+  --cm-code-fg: #0f172a;
+  --cm-table-head: #f1f5f9;
+  --cm-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --cm-shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+  --cm-radius: 12px;
+  --cm-radius-sm: 8px;
+  --cm-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --cm-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --cm-primary: #2dd4bf;
+    --cm-primary-strong: #14b8a6;
+    --cm-primary-deep: #0d9488;
+    --cm-primary-bright: #5eead4;
+    --cm-primary-ghost: rgba(45, 212, 191, 0.11);
+    --cm-primary-ghost-2: rgba(45, 212, 191, 0.2);
+    --cm-accent: #fbbf24;
+    --cm-accent-ghost: rgba(251, 191, 36, 0.16);
+    --cm-sky: #38bdf8;
+    --cm-sky-ghost: rgba(56, 189, 248, 0.18);
+    --cm-rose: #fb7185;
+    --cm-rose-ghost: rgba(251, 113, 133, 0.16);
+    --cm-violet: #a78bfa;
+    --cm-violet-ghost: rgba(167, 139, 250, 0.16);
+
+    --cm-text: #e2e8f0;
+    --cm-heading: #f8fafc;
+    --cm-muted: #94a3b8;
+    --cm-faint: #64748b;
+    --cm-border: #1e293b;
+    --cm-border-strong: #334155;
+    --cm-bg: #080d14;
+    --cm-bg-soft: #0d1420;
+    --cm-surface: #101927;
+    --cm-raise: #0f2127;
+    --cm-code-bg: #0c1420;
+    --cm-code-fg: #e2e8f0;
+    --cm-table-head: #111b2a;
+    --cm-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+    --cm-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.55);
+  }
+}
+
+:root[data-theme="dark"] {
+  --cm-primary: #2dd4bf;
+  --cm-primary-strong: #14b8a6;
+  --cm-primary-deep: #0d9488;
+  --cm-primary-bright: #5eead4;
+  --cm-primary-ghost: rgba(45, 212, 191, 0.11);
+  --cm-primary-ghost-2: rgba(45, 212, 191, 0.2);
+  --cm-accent: #fbbf24;
+  --cm-accent-ghost: rgba(251, 191, 36, 0.16);
+  --cm-sky: #38bdf8;
+  --cm-sky-ghost: rgba(56, 189, 248, 0.18);
+  --cm-rose: #fb7185;
+  --cm-rose-ghost: rgba(251, 113, 133, 0.16);
+  --cm-violet: #a78bfa;
+  --cm-violet-ghost: rgba(167, 139, 250, 0.16);
+
+  --cm-text: #e2e8f0;
+  --cm-heading: #f8fafc;
+  --cm-muted: #94a3b8;
+  --cm-faint: #64748b;
+  --cm-border: #1e293b;
+  --cm-border-strong: #334155;
+  --cm-bg: #080d14;
+  --cm-bg-soft: #0d1420;
+  --cm-surface: #101927;
+  --cm-raise: #0f2127;
+  --cm-code-bg: #0c1420;
+  --cm-code-fg: #e2e8f0;
+  --cm-table-head: #111b2a;
+  --cm-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --cm-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.55);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: var(--cm-font-sans);
+  font-size: 15.5px;
+  line-height: 1.65;
+  color: var(--cm-text);
+  background: var(--cm-bg);
+}
+
+/* Header */
+.site-header {
+  position: sticky; top: 0; z-index: 40;
+  height: 58px; padding: 0 22px;
+  display: flex; align-items: center; justify-content: space-between;
+  background: color-mix(in srgb, var(--cm-bg) 88%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--cm-border);
+}
+.site-title-box { display: flex; align-items: center; gap: 10px; }
+.site-title {
+  display: inline-flex; align-items: center; gap: 8px;
+  text-decoration: none; color: var(--cm-heading);
+  font-weight: 800; font-size: 1.12rem; letter-spacing: -0.02em;
+}
+.site-badge {
+  font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+  background: var(--cm-primary-ghost); color: var(--cm-primary-strong);
+  border: 1px solid var(--cm-primary-ghost-2);
+}
+.site-aux { display: flex; align-items: center; gap: 10px; }
+.site-aux a {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 0.85rem; font-weight: 600; text-decoration: none;
+  color: var(--cm-text); padding: 6px 11px; border-radius: 8px;
+  border: 1px solid var(--cm-border); background: var(--cm-surface);
+}
+.site-aux a:hover { border-color: var(--cm-primary); color: var(--cm-primary-strong); }
+.icon-btn {
+  width: 34px; height: 34px; border-radius: 8px;
+  border: 1px solid var(--cm-border); background: var(--cm-surface);
+  color: var(--cm-text); cursor: pointer; display: inline-flex;
+  align-items: center; justify-content: center;
+}
+.icon-btn:hover { border-color: var(--cm-primary); color: var(--cm-primary); }
+.read-progress {
+  position: absolute; left: 0; bottom: 0; height: 2px; width: 0%;
+  background: linear-gradient(90deg, var(--cm-primary), var(--cm-accent));
+  transition: width 80ms linear;
+}
+
+/* Shell */
+.site-shell {
+  display: grid; grid-template-columns: 230px minmax(0, 1fr);
+  max-width: 1280px; margin: 0 auto;
+}
+.site-nav {
+  position: sticky; top: 58px; height: calc(100vh - 58px);
+  padding: 24px 16px; border-right: 1px solid var(--cm-border);
+  overflow-y: auto;
+}
+.nav-label {
+  font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.08em; color: var(--cm-faint); margin: 0 0 10px 10px;
+}
+.nav-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.nav-list a {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+  border-radius: 8px; text-decoration: none; color: var(--cm-muted);
+  font-size: 0.88rem; font-weight: 600;
+}
+.nav-list a:hover, .nav-list a.active {
+  background: var(--cm-primary-ghost); color: var(--cm-primary-strong);
+}
+.nav-meta {
+  margin-top: 22px; padding: 12px; border-radius: 10px;
+  background: var(--cm-bg-soft); border: 1px solid var(--cm-border);
+  font-size: 0.8rem; color: var(--cm-muted);
+}
+.nav-meta strong { display: block; color: var(--cm-heading); margin-bottom: 4px; }
+.nav-meta code {
+  display: block; margin-top: 6px; padding: 5px 8px; border-radius: 6px;
+  background: var(--cm-code-bg); color: var(--cm-code-fg); font-family: var(--cm-font-mono);
+  font-size: 0.76rem;
+}
+
+.site-content { padding: 34px 40px 80px; min-width: 0; }
+@media (max-width: 920px) {
+  .site-shell { grid-template-columns: 1fr; }
+  .site-nav { display: none; }
+  .site-content { padding: 24px 18px 60px; }
+}
+
+/* Typography & Hero */
+h1, h2, h3 { color: var(--cm-heading); letter-spacing: -0.02em; }
+h2 {
+  margin-top: 48px; padding-bottom: 8px;
+  border-bottom: 1px solid var(--cm-border); font-size: 1.48rem;
+}
+code {
+  font-family: var(--cm-font-mono); font-size: 0.86em;
+  padding: 1px 5px; border-radius: 5px;
+  background: var(--cm-code-bg); color: var(--cm-code-fg);
+}
+.eyebrow {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 0.78rem; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--cm-primary-strong);
+  padding: 4px 11px; border-radius: 999px;
+  background: var(--cm-primary-ghost); border: 1px solid var(--cm-primary-ghost-2);
+}
+.eyebrow .dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--cm-primary);
+  animation: pulse 2s infinite;
+}
+.hero h1 { font-size: 2.75rem; margin: 14px 0 8px; line-height: 1.1; }
+.hero-grad {
+  background: linear-gradient(120deg, var(--cm-primary-strong), var(--cm-primary-bright) 55%, var(--cm-accent));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.hero-lead { font-size: 1.1rem; color: var(--cm-muted); max-width: 720px; margin: 0 0 20px; }
+.hero-install {
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 8px 10px 8px 14px; border-radius: 10px;
+  background: var(--cm-code-bg); border: 1px solid var(--cm-border-strong);
+  font-family: var(--cm-font-mono); font-size: 0.9rem; margin-bottom: 22px;
+}
+.hero-install .prompt { color: var(--cm-primary); font-weight: 700; }
+.btn-copy, .ctrl-btn {
+  font-family: var(--cm-font-sans); font-size: 0.78rem; font-weight: 700;
+  padding: 5px 11px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--cm-border-strong); background: var(--cm-surface);
+  color: var(--cm-text); transition: all 140ms ease;
+}
+.btn-copy:hover, .ctrl-btn:hover { border-color: var(--cm-primary); color: var(--cm-primary-strong); }
+.ctrl-btn.is-active {
+  background: var(--cm-primary); border-color: var(--cm-primary); color: #ffffff;
+}
+
+/* Metrics strip */
+.stats-strip {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px; margin: 22px 0 32px;
+}
+@media (max-width: 700px) { .stats-strip { grid-template-columns: repeat(2, 1fr); } }
+.stat-card {
+  padding: 15px 16px; border-radius: var(--cm-radius);
+  background: var(--cm-surface); border: 1px solid var(--cm-border);
+  box-shadow: var(--cm-shadow-sm);
+}
+.stat-val { font-size: 1.55rem; font-weight: 800; color: var(--cm-primary-strong); line-height: 1.2; }
+.stat-lbl { font-size: 0.8rem; color: var(--cm-muted); margin-top: 3px; }
+
+/* Stage / Diagram Cards */
+.stage-card {
+  border-radius: var(--cm-radius); border: 1px solid var(--cm-border);
+  background: var(--cm-surface); box-shadow: var(--cm-shadow-md);
+  overflow: hidden; margin: 20px 0;
+}
+.stage-bar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 10px 14px; background: var(--cm-bg-soft); border-bottom: 1px solid var(--cm-border);
+}
+.stage-title {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 0.86rem; font-weight: 700; color: var(--cm-heading);
+}
+.stage-dots { display: inline-flex; gap: 5px; }
+.stage-dots span { width: 9px; height: 9px; border-radius: 50%; background: var(--cm-border-strong); }
+.stage-dots span:first-child { background: #fb7185; }
+.stage-dots span:nth-child(2) { background: #fbbf24; }
+.stage-dots span:nth-child(3) { background: #34d399; }
+.stage-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.stage-body { padding: 18px; overflow-x: auto; }
+.stage-body svg { width: 100%; height: auto; display: block; }
+.stage-caption {
+  padding: 11px 16px; border-top: 1px solid var(--cm-border);
+  background: var(--cm-bg-soft); font-size: 0.84rem; color: var(--cm-muted);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.step-pill {
+  font-family: var(--cm-font-mono); font-size: 0.78rem; font-weight: 700;
+  padding: 3px 9px; border-radius: 999px;
+  background: var(--cm-primary-ghost); color: var(--cm-primary-strong);
+}
+
+/* Algorithm Tabs */
+.algo-tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+.algo-tab {
+  padding: 8px 15px; border-radius: 9px; cursor: pointer;
+  border: 1px solid var(--cm-border-strong); background: var(--cm-surface);
+  color: var(--cm-text); font-weight: 700; font-size: 0.86rem;
+}
+.algo-tab.is-active {
+  background: var(--cm-primary); border-color: var(--cm-primary); color: #fff;
+}
+
+/* Playground */
+.preset-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.preset-chip {
+  font-size: 0.76rem; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--cm-border-strong); background: var(--cm-surface);
+  color: var(--cm-muted); cursor: pointer;
+}
+.preset-chip:hover { border-color: var(--cm-primary); color: var(--cm-primary-strong); }
+.preset-chip.is-active {
+  background: var(--cm-primary-ghost-2); border-color: var(--cm-primary);
+  color: var(--cm-primary-strong);
+}
+.pg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+@media (max-width: 760px) { .pg-grid { grid-template-columns: 1fr; } }
+.pg-field { display: flex; flex-direction: column; gap: 5px; }
+.pg-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pg-label { font-size: 0.78rem; font-weight: 700; color: var(--cm-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.pg-input {
+  width: 100%; padding: 8px 11px; border-radius: 8px;
+  border: 1px solid var(--cm-border-strong); background: var(--cm-code-bg);
+  color: var(--cm-code-fg); font-family: var(--cm-font-mono); font-size: 0.84rem;
+}
+.pg-input:focus { outline: none; border-color: var(--cm-primary); box-shadow: 0 0 0 3px var(--cm-primary-ghost-2); }
+.badge-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.eng-badge {
+  font-size: 0.7rem; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+  font-family: var(--cm-font-mono);
+}
+.eng-fast { background: rgba(16, 185, 129, 0.16); color: #047857; border: 1px solid rgba(16, 185, 129, 0.4); }
+.eng-lua { background: var(--cm-violet-ghost); color: var(--cm-violet); border: 1px solid color-mix(in srgb, var(--cm-violet) 40%, transparent); }
+.eng-const { background: var(--cm-sky-ghost); color: var(--cm-sky); }
+.eng-base { background: var(--cm-accent-ghost); color: var(--cm-accent); }
+.eng-err { background: var(--cm-rose-ghost); color: var(--cm-rose); }
+:root[data-theme="dark"] .eng-fast { color: #34d399; }
+
+.pg-toggles {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 8px; background: var(--cm-bg-soft);
+  border: 1px solid var(--cm-border); margin-bottom: 14px; font-size: 0.84rem;
+}
+.pg-toggles label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }
+.pg-toggles select, .pg-toggles input[type="number"] {
+  padding: 3px 7px; border-radius: 6px; border: 1px solid var(--cm-border-strong);
+  background: var(--cm-surface); color: var(--cm-text); font-family: var(--cm-font-mono); font-size: 0.8rem;
+}
+
+.cli-preview {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 14px; border-radius: 9px; background: var(--cm-code-bg);
+  border: 1px solid var(--cm-border); margin-bottom: 16px;
+}
+.cli-preview code {
+  background: none; padding: 0; font-size: 0.8rem; word-break: break-all; color: var(--cm-heading);
+}
+
+/* Tables */
+table {
+  width: 100%; border-collapse: collapse; margin: 14px 0;
+  font-size: 0.86rem; border: 1px solid var(--cm-border); border-radius: 8px; overflow: hidden;
+}
+th, td { padding: 8px 11px; text-align: left; border-bottom: 1px solid var(--cm-border); }
+th { background: var(--cm-table-head); color: var(--cm-heading); font-weight: 700; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+tr:last-child td { border-bottom: none; }
+td.mono { font-family: var(--cm-font-mono); font-size: 0.82rem; }
+
+/* Legend pills */
+.legend-row { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.78rem; color: var(--cm-muted); margin-bottom: 10px; }
+.legend-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.legend-swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+/* Benchmark bars */
+.bench-row { display: grid; grid-template-columns: 230px 1fr 90px; align-items: center; gap: 12px; margin: 10px 0; }
+@media (max-width: 640px) { .bench-row { grid-template-columns: 1fr; gap: 4px; } }
+.bench-lbl { font-family: var(--cm-font-mono); font-size: 0.8rem; color: var(--cm-heading); font-weight: 600; }
+.bench-track { height: 22px; background: var(--cm-bg-soft); border: 1px solid var(--cm-border); border-radius: 6px; position: relative; overflow: hidden; }
+.bench-bar-old { position: absolute; left: 0; top: 0; bottom: 0; background: var(--cm-border-strong); opacity: 0.5; }
+.bench-bar-new { position: absolute; left: 0; top: 3px; bottom: 3px; border-radius: 4px; background: linear-gradient(90deg, var(--cm-primary-strong), var(--cm-primary-bright)); }
+.bench-speed { font-family: var(--cm-font-mono); font-size: 0.82rem; font-weight: 800; color: var(--cm-primary-strong); text-align: right; }
+
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.85); } }
+@keyframes dashflow { to { stroke-dashoffset: -24; } }
+.anim-flow { stroke-dasharray: 6 4; animation: dashflow 1.2s linear infinite; }
+.paused .anim-flow { animation-play-state: paused; }
+
+.site-footer {
+  max-width: 1280px; margin: 0 auto; padding: 20px 40px 40px;
+  border-top: 1px solid var(--cm-border); display: flex;
+  justify-content: space-between; font-size: 0.84rem; color: var(--cm-muted);
+}
+</style>
+</head>
+<body>
+<header class="site-header">
+  <div class="site-title-box">
+    <a class="site-title" href="#top">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--cm-primary)"/>
+        <path d="M7 15L10 9L13.5 14L17 8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>countmut</span>
+    </a>
+    <span class="site-badge">C core + Lua 5.4</span>
+  </div>
+  <div class="site-aux">
+    <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle theme" title="Toggle light/dark theme"></button>
+    <a href="https://github.com/y9c/countmut" target="_blank" rel="noopener">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.1c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.41.35.78 1.05.78 2.12v3.14c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+      <span>GitHub</span>
+    </a>
+  </div>
+  <div id="read-progress" class="read-progress"></div>
+</header>
+
+<div class="site-shell" id="top">
+  <nav class="site-nav" aria-label="Main">
+    <div class="nav-label">CountMut Guide</div>
+    <ul class="nav-list">
+      <li><a href="#top" class="active">Overview</a></li>
+      <li><a href="#algorithms">Two Counting Algorithms</a></li>
+      <li><a href="#playground">Grammar Playground</a></li>
+      <li><a href="#grammar-ref">Expression Reference</a></li>
+      <li><a href="#perf-model">Performance Model</a></li>
+    </ul>
+    <div class="nav-meta">
+      <strong>Quick Install</strong>
+      Self-contained C core (htslib + vendored Lua 5.4).
+      <code>pip install countmut</code>
+    </div>
+  </nav>
+
+  <main class="site-content">
+    <section class="hero">
+      <div class="eyebrow"><span class="dot"></span> Unified Strand-Aware Mutation Counter</div>
+      <h1><span class="hero-grad">CountMut</span></h1>
+      <p class="hero-lead">One ultra-fast C counting core with two byte-identical walk engines (<strong>Pileup</strong> &amp; <strong>Read-Walk</strong>), mate-overlap deduplication, a native C bytecode filter VM, and composable <code>-e</code> / <code>-p</code> / <code>--output-format</code> expressions.</p>
+      <div class="hero-install">
+        <span class="prompt">$</span>
+        <span>pip install countmut</span>
+        <button type="button" class="btn-copy" data-copy="pip install countmut">Copy</button>
+      </div>
+
+      <div class="stats-strip">
+        <div class="stat-card"><div class="stat-val">2 Engines</div><div class="stat-lbl">Pileup &amp; Read-Walk, byte-identical</div></div>
+        <div class="stat-card"><div class="stat-val">3 Formats</div><div class="stat-lbl">Native BAM, CRAM &amp; SAM input</div></div>
+        <div class="stat-card"><div class="stat-val">4 Groups</div><div class="stat-lbl">Per-site router slots (<code>a.0</code>&ndash;<code>a.3</code>)</div></div>
+        <div class="stat-card"><div class="stat-val">3 Outputs</div><div class="stat-lbl">Composition TSV, template &amp; VCF</div></div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 1: TWO ALGORITHMS ANIMATED SCHEMATIC                        -->
+    <!-- =================================================================== -->
+    <section id="algorithms">
+      <h2>Two Counting Algorithms (Animated)</h2>
+      <p>CountMut implements two complementary BAM-walk strategies inside <code>backend/countmut_core.c</code>. Both enforce identical biological strand attribution, <code>(mapq, R1, bq)</code> mate-overlap deduplication, and <code>-e</code>/<code>-p</code> filtering &mdash; switch tabs or step through each frame to see how they traverse the exact same reads differently.</p>
+
+      <div class="algo-tabs">
+        <button type="button" class="algo-tab is-active" data-algo="pileup">1. Pileup Engine (Column Sweep)</button>
+        <button type="button" class="algo-tab" data-algo="readwalk">2. Read-Walk Engine (Read-by-Read)</button>
+      </div>
+
+      <div class="stage-card" id="algo-stage">
+        <div class="stage-bar">
+          <span class="stage-title">
+            <span class="stage-dots"><span></span><span></span><span></span></span>
+            <span id="algo-bar-title">Pileup Engine &mdash; htslib bam_mplp_auto() column-by-column sweep</span>
+          </span>
+          <div class="stage-controls">
+            <button type="button" class="ctrl-btn" id="algo-prev">&larr; Step</button>
+            <button type="button" class="ctrl-btn is-active" id="algo-play">Pause</button>
+            <button type="button" class="ctrl-btn" id="algo-next">Step &rarr;</button>
+            <button type="button" class="ctrl-btn" id="algo-reset">Reset</button>
+          </div>
+        </div>
+        <div class="stage-body">
+          <svg id="algo-svg" viewBox="0 0 860 330" role="img" aria-label="Animated schematic comparing Pileup and Read-Walk algorithms"></svg>
+        </div>
+        <div class="stage-caption">
+          <span id="algo-step-text">Initializing...</span>
+          <span class="step-pill" id="algo-step-pill">Step 1 / 10</span>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>Pileup (<code>--engine pileup</code>, default)</th><th>Read-Walk (<code>--engine read-walk</code>)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Traversal axis</strong></td><td>Column-by-column (<code>pos = beg..end-1</code>) via <code>bam_mplp_auto</code></td><td>Read-by-read along each read's CIGAR</td></tr>
+          <tr><td><strong>Mate-overlap dedup</strong></td><td>Per-column <code>khash(qname)</code> (skipped when depth = 1)</td><td>Exact <code>bam_endpos</code> check: <code>ovl=0</code> direct O(1), <code>ovl=1</code> per-fragment buffer <code>fovl</code>, fallback <code>posq</code></td></tr>
+          <tr><td><strong>Read-constant <code>-e</code></strong></td><td>Memoized per pileup slot pointer (<code>pexc</code>)</td><td>Evaluated once before CIGAR loop; rejected reads skip every base</td></tr>
+          <tr><td><strong>Best workload</strong></td><td>Ultra-deep hotspots (rRNA / amplicon / targeted panels)</td><td>Moderate depth, heavy read-level filtering, <code>--strandless</code> dense array</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 2: INTERACTIVE GRAMMAR VISUAL PLAYGROUND                    -->
+    <!-- =================================================================== -->
+    <section id="playground">
+      <h2>Interactive Filter &amp; Output Grammar Playground</h2>
+      <p>Try real <code>-e</code> (read filter / group router), <code>-p</code> (site filter), and <code>--output-format</code> templates against a live mini-BAM dataset below. Watch which expressions compile to the <strong>C bytecode fast path</strong> vs <strong>Lua 5.4 VM</strong>, inspect per-base routing &amp; mate deduplication on the alignment track, and copy the exact CLI command.</p>
+
+      <div class="stage-card">
+        <div class="stage-bar">
+          <span class="stage-title">Live Grammar Evaluator</span>
+          <div class="preset-row" id="pg-presets">
+            <button type="button" class="preset-chip is-active" data-preset="qc">Standard QC</button>
+            <button type="button" class="preset-chip" data-preset="m6a">m6A 2-Group Router</button>
+            <button type="button" class="preset-chip" data-preset="editing">A&rarr;I Editing</button>
+            <button type="button" class="preset-chip" data-preset="strandless">Strandless Depth</button>
+            <button type="button" class="preset-chip" data-preset="regex">Regex + Tag Sugar</button>
+          </div>
+        </div>
+        <div class="stage-body">
+          <div class="pg-grid">
+            <div class="pg-field">
+              <div class="pg-label-row">
+                <label class="pg-label" for="pg-e">-e / --expression (read filter &amp; router)</label>
+                <div class="badge-row" id="pg-e-badges"></div>
+              </div>
+              <input id="pg-e" class="pg-input" type="text" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="pg-field">
+              <div class="pg-label-row">
+                <label class="pg-label" for="pg-p">-p / --pile-expression (site filter)</label>
+                <div class="badge-row" id="pg-p-badges"></div>
+              </div>
+              <input id="pg-p" class="pg-input" type="text" spellcheck="false" autocomplete="off">
+            </div>
+          </div>
+
+          <div class="pg-grid">
+            <div class="pg-field">
+              <label class="pg-label" for="pg-fmt">--output-format (custom row template, optional)</label>
+              <input id="pg-fmt" class="pg-input" type="text" placeholder="Leave empty for default composition TSV" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="pg-field">
+              <label class="pg-label" for="pg-hdr">--fmt-header (optional header for template)</label>
+              <input id="pg-hdr" class="pg-input" type="text" placeholder="e.g. chrom\tpos\tstrand\ta\tg" spellcheck="false" autocomplete="off">
+            </div>
+          </div>
+
+          <div class="pg-toggles">
+            <label><input type="checkbox" id="pg-strandless"> <code>--strandless</code></label>
+            <label><code>--target-base</code>
+              <select id="pg-target">
+                <option value="">(all)</option>
+                <option value="A">A</option>
+                <option value="C">C</option>
+                <option value="G">G</option>
+                <option value="T">T</option>
+              </select>
+            </label>
+            <label><code>--motif-pad</code>
+              <input type="number" id="pg-pad" min="0" max="4" value="2" style="width:54px;">
+            </label>
+            <label><code>--engine</code>
+              <select id="pg-engine">
+                <option value="auto">auto</option>
+                <option value="pileup">pileup</option>
+                <option value="read-walk">read-walk</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="cli-preview">
+            <code id="pg-cli"></code>
+            <button type="button" class="btn-copy" id="pg-copy-cli">Copy CLI</button>
+          </div>
+
+          <div class="legend-row">
+            <span class="legend-item"><span class="legend-swatch" style="background:#10b981;"></span> Group 0 (kept)</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#0284c7;"></span> Group 1 (routed)</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b;"></span> Mate-overlap loser (deduped)</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#f43f5e;opacity:0.45;"></span> Dropped by <code>-e</code></span>
+          </div>
+
+          <svg id="pg-track-svg" viewBox="0 0 860 220" role="img" aria-label="Live visual alignment track showing per-base filter and router outcomes"></svg>
+
+          <div id="pg-error" style="color:var(--cm-rose);font-family:var(--cm-font-mono);font-size:0.82rem;margin:8px 0;"></div>
+
+          <div style="overflow-x:auto;">
+            <table id="pg-out-table"></table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 3: EXPRESSION REFERENCE QUICK CARD                          -->
+    <!-- =================================================================== -->
+    <section id="grammar-ref">
+      <h2>Expression Grammar Quick Reference</h2>
+      <table>
+        <thead><tr><th>Syntax</th><th>Meaning</th><th>Execution Path</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">bq &gt;= 20 and dist5 &gt;= 2</td><td>Per-base Phred quality &amp; 5&prime; distance</td><td><span class="eng-badge eng-fast">C Bytecode</span> <span class="eng-badge eng-base">per-base</span></td></tr>
+          <tr><td class="mono">flags &amp; (SECONDARY | DUP) == 0</td><td>SAM flag bitmask with symbolic constants</td><td><span class="eng-badge eng-fast">C Bytecode</span> <span class="eng-badge eng-const">read-const</span></td></tr>
+          <tr><td class="mono">exists([NM]) &amp;&amp; [NM] &lt;= 3</td><td>Aux tag presence &amp; integer value (C sugar)</td><td><span class="eng-badge eng-lua">Lua 5.4</span> <span class="eng-badge eng-const">read-const</span></td></tr>
+          <tr><td class="mono">rname =~ '^chr[0-9]+$'</td><td>POSIX ERE regex match</td><td><span class="eng-badge eng-lua">Lua 5.4</span> <span class="eng-badge eng-const">read-const</span></td></tr>
+          <tr><td class="mono">([NS]&lt;=1) and (([Yf]&gt;=1 and bq&gt;=20) and 1 or 0)</td><td>Group router: drop (<code>false</code>), slot <code>0</code>, or slot <code>1</code></td><td><span class="eng-badge eng-lua">Lua 5.4</span> <span class="eng-badge eng-base">per-base</span></td></tr>
+          <tr><td class="mono">-p "ref == 'A' and depth &gt;= 5 and g &gt; 2"</td><td>Site filter on reference base, depth, allele count</td><td><span class="eng-badge eng-fast">C Bytecode</span></td></tr>
+          <tr><td class="mono">--output-format "{chrom}\t{pos+1}\t{a.0}\t{a.1}"</td><td>Per-group template cells with <code>round()</code> / <code>int()</code></td><td><span class="eng-badge eng-lua">Lua 5.4</span> (lazy globals)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- SECTION 4: PERFORMANCE MODEL                                        -->
+    <!-- =================================================================== -->
+    <section id="perf-model">
+      <h2>Execution &amp; Performance Model</h2>
+      <p>Every filter expression is analyzed once at startup and dispatched to the cheapest execution path automatically:</p>
+      <table>
+        <thead><tr><th>Path</th><th>When it activates</th><th>Evaluation frequency</th></tr></thead>
+        <tbody>
+          <tr><td><span class="eng-badge eng-fast">C Bytecode</span> <span class="eng-badge eng-const">read-const</span></td><td><code>mapq</code>, <code>flags</code>, <code>strand</code>, <code>qlen</code>, <code>r1</code>/<code>r2</code>, bitwise <code>&amp;</code>/<code>|</code></td><td>Once per read (no Lua VM)</td></tr>
+          <tr><td><span class="eng-badge eng-fast">C Bytecode</span> <span class="eng-badge eng-base">per-base</span></td><td><code>bq</code>, <code>qpos</code>, <code>dist5</code>, <code>dist3</code>, <code>base</code>, <code>ref</code>, arithmetic <code>+</code>/<code>-</code></td><td>Once per aligned base (no Lua VM)</td></tr>
+          <tr><td><span class="eng-badge eng-lua">Lua 5.4</span> <span class="eng-badge eng-const">read-const</span></td><td>Aux tags (<code>[NM]</code>, <code>exists([XX])</code>), regex (<code>=~</code>), <code>rname</code>, <code>qname</code></td><td>Once per read (memoized in pileup)</td></tr>
+          <tr><td><span class="eng-badge eng-lua">Lua 5.4</span> <span class="eng-badge eng-base">per-base</span></td><td>Multi-group routers combining tags + per-base fields (e.g. bisulfite <code>a.0</code>/<code>a.1</code>)</td><td>Once per aligned base (lazy fields)</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>CountMut &mdash; MIT License &middot; Chang Ye</span>
+  <a href="#top" style="color:var(--cm-primary-strong);text-decoration:none;font-weight:700;">&uarr; Back to top</a>
+</footer>
+
+<script>
+(function() {
+  /* ---- Theme toggle ---- */
+  var themeBtn = document.getElementById('theme-toggle');
+  function currentTheme() {
+    var attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'dark' || attr === 'light') return attr;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  function renderThemeIcon() {
+    var dark = currentTheme() === 'dark';
+    themeBtn.innerHTML = dark
+      ? '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+      : '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  }
+  themeBtn.addEventListener('click', function() {
+    var next = currentTheme() === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('cm-theme', next); } catch (e) {}
+    renderThemeIcon();
+  });
+  renderThemeIcon();
+
+  /* ---- Scroll progress ---- */
+  var prog = document.getElementById('read-progress');
+  window.addEventListener('scroll', function() {
+    var h = document.documentElement;
+    var pct = h.scrollHeight > h.clientHeight ? (h.scrollTop / (h.scrollHeight - h.clientHeight)) * 100 : 0;
+    prog.style.width = Math.min(100, Math.max(0, pct)) + '%';
+  }, { passive: true });
+
+  /* ---- Copy buttons ---- */
+  document.querySelectorAll('[data-copy]').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      navigator.clipboard && navigator.clipboard.writeText(btn.getAttribute('data-copy'));
+      var old = btn.textContent; btn.textContent = 'Copied!';
+      setTimeout(function() { btn.textContent = old; }, 1200);
+    });
+  });
+
+  /* =========================================================================
+   * 1. ANIMATED TWO-ALGORITHM SCHEMATIC (Pileup vs Read-Walk)
+   * ========================================================================= */
+  var REF10 = 'GGAAACGTAC';
+  var DEMO_READS = [
+    { id: 'frag1 (R1 +)', qname: 'frag1', strand: '+', r1: true,  start: 0, seq: 'GGAGAC', mapq: 60, bq: [40,40,40,40,40,40], ovl: 'R1' },
+    { id: 'frag1 (R2 +)', qname: 'frag1', strand: '+', r1: false, start: 3, seq: 'AACGTA', mapq: 60, bq: [40,40,40,40,40,40], ovl: 'R2' },
+    { id: 'read2 (-)',    qname: 'read2', strand: '-', r1: true,  start: 2, seq: 'AGACGTA', mapq: 60, bq: [40,40,40,40,40,40,40], ovl: 'solo' },
+    { id: 'lowQ (+)',     qname: 'lowQ',  strand: '+', r1: true,  start: 1, seq: 'GAAACG', mapq: 5,  bq: [40,40,40,40,40,40], ovl: 'fail' },
+  ];
+
+  var algoMode = 'pileup';
+  var algoStep = 0;
+  var algoPlaying = true;
+  var algoTimer = null;
+
+  var svgNS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, parent) {
+    var n = document.createElementNS(svgNS, tag);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+  function txt(str, attrs, parent) {
+    var n = el('text', attrs, parent);
+    n.textContent = str;
+    return n;
+  }
+
+  function renderAlgo() {
+    var svg = document.getElementById('algo-svg');
+    svg.innerHTML = '';
+    var colX = 165, colW = 62, refY = 38;
+    var maxSteps = algoMode === 'pileup' ? 10 : 6;
+    if (algoStep >= maxSteps) algoStep = 0;
+
+    // Header reference track
+    txt('Reference', { x: 18, y: refY + 19, 'font-size': 12, 'font-weight': 700, fill: 'var(--cm-muted)' }, svg);
+    for (var p = 0; p < 10; p++) {
+      var x = colX + p * colW;
+      var activeCol = (algoMode === 'pileup' && p === algoStep);
+      el('rect', {
+        x: x, y: refY, width: colW - 6, height: 28, rx: 6,
+        fill: activeCol ? 'var(--cm-primary)' : 'var(--cm-bg-soft)',
+        stroke: activeCol ? 'var(--cm-primary)' : 'var(--cm-border-strong)', 'stroke-width': activeCol ? 2 : 1
+      }, svg);
+      txt(REF10[p], {
+        x: x + (colW - 6) / 2, y: refY + 18, 'text-anchor': 'middle',
+        'font-family': 'var(--cm-font-mono)', 'font-size': 13, 'font-weight': 800,
+        fill: activeCol ? '#ffffff' : 'var(--cm-heading)'
+      }, svg);
+      txt(String(p + 1), {
+        x: x + (colW - 6) / 2, y: refY - 6, 'text-anchor': 'middle',
+        'font-family': 'var(--cm-font-mono)', 'font-size': 10, fill: 'var(--cm-faint)'
+      }, svg);
+    }
+
+    // Pileup vertical scanner highlight
+    if (algoMode === 'pileup') {
+      var sx = colX + algoStep * colW - 3;
+      el('rect', {
+        x: sx, y: refY - 4, width: colW, height: 215, rx: 10,
+        fill: 'var(--cm-primary-ghost)', stroke: 'var(--cm-primary)', 'stroke-width': 1.8, 'stroke-dasharray': '5 3'
+      }, svg);
+    }
+
+    // Draw reads
+    var rowStart = 84, rowH = 38;
+    DEMO_READS.forEach(function(r, idx) {
+      var y = rowStart + idx * rowH;
+      var isCurRead = (algoMode === 'readwalk' && idx === algoStep);
+      var isPastRead = (algoMode === 'readwalk' && idx < algoStep);
+
+      if (isCurRead) {
+        el('rect', {
+          x: 10, y: y - 4, width: 840, height: 34, rx: 8,
+          fill: r.ovl === 'fail' ? 'var(--cm-rose-ghost)' : 'var(--cm-primary-ghost)',
+          stroke: r.ovl === 'fail' ? 'var(--cm-rose)' : 'var(--cm-primary)', 'stroke-width': 1.6
+        }, svg);
+      }
+
+      txt(r.id, {
+        x: 18, y: y + 17, 'font-family': 'var(--cm-font-mono)', 'font-size': 11.5,
+        'font-weight': isCurRead ? 800 : 600,
+        fill: r.ovl === 'fail' ? 'var(--cm-rose)' : 'var(--cm-heading)'
+      }, svg);
+      txt('MQ=' + r.mapq, {
+        x: 112, y: y + 17, 'font-family': 'var(--cm-font-mono)', 'font-size': 10,
+        fill: r.mapq < 20 ? 'var(--cm-rose)' : 'var(--cm-faint)'
+      }, svg);
+
+      for (var k = 0; k < r.seq.length; k++) {
+        var pos = r.start + k;
+        var bx = colX + pos * colW;
+        var base = r.seq[k];
+        var isMut = base !== REF10[pos];
+        var isOvlLoser = (r.ovl === 'R2' && pos >= 3 && pos <= 5);
+        var fill = 'var(--cm-surface)';
+        var stroke = 'var(--cm-border-strong)';
+        var tfill = isMut ? 'var(--cm-accent)' : 'var(--cm-text)';
+        var op = 1;
+
+        if (r.ovl === 'fail') {
+          fill = 'var(--cm-rose-ghost)'; stroke = 'var(--cm-rose)'; tfill = 'var(--cm-rose)'; op = 0.55;
+        } else if (isOvlLoser && ((algoMode === 'pileup' && pos === algoStep) || (algoMode === 'readwalk' && algoStep >= 1))) {
+          fill = 'var(--cm-accent-ghost)'; stroke = 'var(--cm-accent)'; tfill = 'var(--cm-accent)'; op = 0.65;
+        } else if ((algoMode === 'pileup' && pos === algoStep) || isCurRead) {
+          fill = isMut ? 'var(--cm-sky-ghost)' : 'var(--cm-primary-ghost-2)';
+          stroke = isMut ? 'var(--cm-sky)' : 'var(--cm-primary)';
+          tfill = isMut ? 'var(--cm-sky)' : 'var(--cm-primary-strong)';
+        } else if (isPastRead) {
+          op = 0.8;
+        }
+
+        el('rect', {
+          x: bx + 2, y: y, width: colW - 10, height: 25, rx: 5,
+          fill: fill, stroke: stroke, 'stroke-width': 1.2, opacity: op
+        }, svg);
+        txt(base + (isOvlLoser ? '*' : ''), {
+          x: bx + (colW - 6) / 2, y: y + 17, 'text-anchor': 'middle',
+          'font-family': 'var(--cm-font-mono)', 'font-size': 12, 'font-weight': 700,
+          fill: tfill, opacity: op
+        }, svg);
+      }
+    });
+
+    // Bottom state box
+    el('rect', {
+      x: 16, y: 254, width: 828, height: 62, rx: 10,
+      fill: 'var(--cm-raise)', stroke: 'var(--cm-border-strong)'
+    }, svg);
+
+    var pill = document.getElementById('algo-step-pill');
+    var caption = document.getElementById('algo-step-text');
+    var titleEl = document.getElementById('algo-bar-title');
+
+    if (algoMode === 'pileup') {
+      titleEl.textContent = 'Pileup Engine — bam_mplp_auto() column-by-column sweep (with -e "mapq >= 20")';
+      pill.textContent = 'Column ' + (algoStep + 1) + ' / 10';
+      var cov = DEMO_READS.filter(function(r) { return algoStep >= r.start && algoStep < r.start + r.seq.length; });
+      var kept = [], dropped = [], deduped = [];
+      var seen = {};
+      cov.forEach(function(r) {
+        if (r.mapq < 20) { dropped.push(r.id); return; }
+        var b = r.seq[algoStep - r.start];
+        if (seen[r.qname]) { deduped.push(r.id + ' loses to R1'); return; }
+        seen[r.qname] = true;
+        kept.push(r.strand + ':' + b);
+      });
+      txt('Column pos=' + (algoStep + 1) + ' (ref ' + REF10[algoStep] + '):  ' + cov.length + ' covering reads  →  ' + (cov.length <= 1 ? 'n=1 fast path (skip qname hash)' : 'khash(qname) dedup'), {
+        x: 32, y: 277, 'font-family': 'var(--cm-font-mono)', 'font-size': 12, 'font-weight': 700, fill: 'var(--cm-heading)'
+      }, svg);
+      txt('Counted: [' + (kept.join(', ') || 'none') + ']   |   Deduped: [' + (deduped.join(', ') || 'none') + ']   |   Filtered (-e): [' + (dropped.join(', ') || 'none') + ']', {
+        x: 32, y: 299, 'font-family': 'var(--cm-font-mono)', 'font-size': 11.2, fill: 'var(--cm-primary-strong)'
+      }, svg);
+      caption.textContent = deduped.length
+        ? 'Overlap at pos ' + (algoStep + 1) + ': frag1 R1 beats R2 via (mapq, R1, bq) tie-breaker — counted once!'
+        : (dropped.length ? 'lowQ (MAPQ=5) rejected by memoized read-constant -e filter.' : 'Emits site immediately after sweeping column ' + (algoStep + 1) + ' — O(depth) memory.');
+    } else {
+      titleEl.textContent = 'Read-Walk Engine — read-by-read CIGAR walk + fovl overlap buffer (with -e "mapq >= 20")';
+      pill.textContent = 'Step ' + (algoStep + 1) + ' / 6';
+      var msgs = [
+        ['Read 1: frag1 (R1 +) [pos 1..6]', 'ovl=1 (ref_end=6 > mpos=4): pos 1..3 direct O(1) into sitemap; pos 4..6 buffered in fovl[frag1].', 'Left mate buffers only [mpos, ref_end) = pos 4..6 in fovl; non-overlapping prefix writes directly!'],
+        ['Read 2: frag1 (R2 +) [pos 4..9]', 'fovl[frag1] hit! Resolves pos 4..6 against R1 (R1 wins), flushes & frees fovl; pos 7..9 direct O(1).', 'Mate pair resolved in O(overlap) without touching the global posq hash; pos 7..9 count direct.'],
+        ['Read 3: read2 (-) [pos 3..9]', 'Single-end (ovl=0): every base written directly into sitemap with zero hash lookups.', 'Single-end / disjoint pairs skip qname hashing entirely.'],
+        ['Read 4: lowQ (+) [MAPQ=5]', 'Read-constant -e "mapq >= 20" fails ONCE before CIGAR walk → entire read skipped!', 'Read-walk wins when -e rejects many reads: 0 bases walked for rejected reads.'],
+        ['Flush: Sort & Emit sitemap', 'Emit accumulated sites in genomic order 1..10 through the shared emit_site() formatter.', 'Produces byte-identical output to the Pileup engine!'],
+        ['Done: 10 sites emitted', 'Both engines yield identical per-strand A/C/G/T/N counts and dedup winners.', 'Click Play/Step to replay the read-walk cycle.'],
+      ];
+      var m = msgs[algoStep];
+      txt(m[0], { x: 32, y: 277, 'font-family': 'var(--cm-font-mono)', 'font-size': 12, 'font-weight': 700, fill: 'var(--cm-heading)' }, svg);
+      txt(m[1], { x: 32, y: 299, 'font-family': 'var(--cm-font-mono)', 'font-size': 11.2, fill: 'var(--cm-primary-strong)' }, svg);
+      caption.textContent = m[2];
+    }
+  }
+
+  function restartAlgoTimer() {
+    if (algoTimer) clearInterval(algoTimer);
+    if (algoPlaying) {
+      algoTimer = setInterval(function() {
+        var maxSteps = algoMode === 'pileup' ? 10 : 6;
+        algoStep = (algoStep + 1) % maxSteps;
+        renderAlgo();
+      }, 1700);
+    }
+  }
+
+  document.querySelectorAll('.algo-tab').forEach(function(t) {
+    t.addEventListener('click', function() {
+      document.querySelectorAll('.algo-tab').forEach(function(x) { x.classList.remove('is-active'); });
+      t.classList.add('is-active');
+      algoMode = t.getAttribute('data-algo');
+      algoStep = 0;
+      renderAlgo();
+      restartAlgoTimer();
+    });
+  });
+  document.getElementById('algo-play').addEventListener('click', function(e) {
+    algoPlaying = !algoPlaying;
+    e.target.textContent = algoPlaying ? 'Pause' : 'Play';
+    e.target.classList.toggle('is-active', algoPlaying);
+    restartAlgoTimer();
+  });
+  document.getElementById('algo-prev').addEventListener('click', function() {
+    var maxSteps = algoMode === 'pileup' ? 10 : 6;
+    algoStep = (algoStep - 1 + maxSteps) % maxSteps;
+    renderAlgo();
+  });
+  document.getElementById('algo-next').addEventListener('click', function() {
+    var maxSteps = algoMode === 'pileup' ? 10 : 6;
+    algoStep = (algoStep + 1) % maxSteps;
+    renderAlgo();
+  });
+  document.getElementById('algo-reset').addEventListener('click', function() {
+    algoStep = 0; renderAlgo();
+  });
+
+  renderAlgo();
+  restartAlgoTimer();
+
+  /* =========================================================================
+   * 2. INTERACTIVE GRAMMAR PLAYGROUND
+   * ========================================================================= */
+  var PG_REF = 'GGAAAACGTT'; // 0-based 0..9 (1-based 1..10)
+  var PG_READS = [
+    { qname: 'p_hi',   flag: 0,   rname: 'chr1', start: 0, seq: 'GGAAAACGTT', bq: [35,35,38,38,38,38,35,35,35,35], mapq: 60, tags: { NS: 0, Yf: 2, Zf: 0, NM: 0 } },
+    { qname: 'p_mut',  flag: 0,   rname: 'chr1', start: 0, seq: 'GGAGAACGTT', bq: [35,35,38,38,38,38,35,35,35,35], mapq: 60, tags: { NS: 1, Yf: 2, Zf: 1, NM: 1 } },
+    { qname: 'p_loq',  flag: 0,   rname: 'chr1', start: 0, seq: 'GGAAAACGTT', bq: [12,12,12,12,12,12,12,12,12,12], mapq: 60, tags: { NS: 0, Yf: 2, Zf: 0, NM: 0 } },
+    { qname: 'pair1',  flag: 99,  rname: 'chr1', start: 1, seq: 'GAAAAC',     bq: [40,40,40,40,40,40],             mapq: 60, tags: { NS: 0, Yf: 1, Zf: 0, NM: 0 } },
+    { qname: 'pair1',  flag: 147, rname: 'chr1', start: 4, seq: 'AACGTT',     bq: [30,30,30,30,30,30],             mapq: 60, tags: { NS: 0, Yf: 1, Zf: 0, NM: 0 } },
+    { qname: 'm_rev',  flag: 16,  rname: 'chr1', start: 2, seq: 'AAAACGTT',   bq: [35,35,35,35,35,35,35,35],       mapq: 50, tags: { NS: 0, Yf: 1, Zf: 0, NM: 0 } },
+  ];
+
+  var PRESETS = {
+    qc: {
+      e: 'mapq >= 20 and bq >= 20 and dist5 >= 2',
+      p: 'depth >= 2',
+      fmt: '', hdr: '', strandless: false, target: '', pad: 2, engine: 'auto'
+    },
+    m6a: {
+      e: '([NS] <= 1) and (([Yf] >= 1 and [Zf] <= 3 and bq >= 20 and qpos >= 2 and qlen - qpos > 2) and 1 or 0)',
+      p: "base == 'A' and depth >= 1",
+      fmt: '{chrom}\\t{pos+1}\\t{strand}\\t{motif}\\t{a.0}\\t{a.1}\\t{g.0}\\t{g.1}',
+      hdr: 'chrom\\tpos\\tstrand\\tmotif\\tu0\\tu1\\tm0\\tm1',
+      strandless: false, target: 'A', pad: 2, engine: 'pileup'
+    },
+    editing: {
+      e: 'mapq >= 30 and flags & (SECONDARY | DUP) == 0',
+      p: "ref == 'A' and g >= 1",
+      fmt: '{chrom}\\t{pos+1}\\t{strand}\\t{a}\\t{g}\\t{round(g/(a+g), 3)}',
+      hdr: 'chrom\\tpos\\tstrand\\tref_A\\talt_G\\trate',
+      strandless: false, target: '', pad: 2, engine: 'pileup'
+    },
+    strandless: {
+      e: 'bq >= 20',
+      p: 'depth >= 3',
+      fmt: '', hdr: '', strandless: true, target: '', pad: 0, engine: 'read-walk'
+    },
+    regex: {
+      e: "exists([NM]) && [NM] <= 1 && rname =~ '^chr[0-9]+$'",
+      p: 'depth >= 1',
+      fmt: '', hdr: '', strandless: false, target: '', pad: 2, engine: 'read-walk'
+    }
+  };
+
+  function bioStrand(flag) {
+    var rev = (flag & 16) !== 0;
+    if (flag & 1) return (flag & 64) ? (rev ? '-' : '+') : (rev ? '+' : '-');
+    return rev ? '-' : '+';
+  }
+  function rcBase(c) { return ({ A:'T', T:'A', C:'G', G:'C' })[c] || 'N'; }
+  function rcStr(s) { return s.split('').reverse().map(rcBase).join(''); }
+
+  /* ---- Zero-eval CSP-safe recursive-descent Lua/countmut expression parser ---- */
+  var FLAG_BITS = { paired:1, proper_pair:2, unmap:4, munmap:8, reverse:16, mreverse:32, read1:64, read2:128, secondary:256, qcfail:512, dup:1024, supplementary:2048 };
+  function luaTruthy(v) { return v !== false && v !== null && v !== undefined; }
+
+  function tokenizeExpr(src) {
+    var toks = [], i = 0, n = src.length;
+    while (i < n) {
+      var c = src[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
+      if (c === "'" || c === '"') {
+        var q = c, s = ''; i++;
+        while (i < n && src[i] !== q) {
+          if (src[i] === '\\' && i + 1 < n) {
+            var nx = src[++i];
+            s += (nx === 't' ? '\t' : nx === 'n' ? '\n' : nx);
+            i++;
+          } else { s += src[i++]; }
+        }
+        if (i >= n) throw new Error('Unterminated string literal');
+        i++;
+        toks.push({ t: 'str', v: s }); continue;
+      }
+      if (c === '[' && i + 3 < n && /[A-Za-z0-9]/.test(src[i+1]) && /[A-Za-z0-9]/.test(src[i+2]) && src[i+3] === ']') {
+        toks.push({ t: 'tag', v: src.slice(i + 1, i + 3) }); i += 4; continue;
+      }
+      if (/[0-9]/.test(c)) {
+        var j = i;
+        while (j < n && /[0-9.]/.test(src[j])) j++;
+        toks.push({ t: 'num', v: parseFloat(src.slice(i, j)) }); i = j; continue;
+      }
+      var two = src.slice(i, i + 2);
+      if (two === '==' || two === '~=' || two === '!=' || two === '<=' || two === '>=' || two === '&&' || two === '||' || two === '=~' || two === '!~') {
+        toks.push({ t: 'op', v: two === '!=' ? '~=' : (two === '&&' ? 'and' : (two === '||' ? 'or' : two)) });
+        i += 2; continue;
+      }
+      if ('()+-*/<>&|,!'.indexOf(c) >= 0) {
+        toks.push({ t: 'op', v: c === '!' ? 'not' : c }); i++; continue;
+      }
+      if (/[A-Za-z_]/.test(c)) {
+        var k = i;
+        while (k < n && /[A-Za-z0-9_.]/.test(src[k])) k++;
+        var id = src.slice(i, k); i = k;
+        if (id === 'and' || id === 'or' || id === 'not') toks.push({ t: 'op', v: id });
+        else if (id === 'true') toks.push({ t: 'bool', v: true });
+        else if (id === 'false') toks.push({ t: 'bool', v: false });
+        else if (id === 'nil') toks.push({ t: 'nil', v: null });
+        else if (id === 'return') continue;
+        else toks.push({ t: 'id', v: id });
+        continue;
+      }
+      throw new Error('Unexpected character "' + c + '"');
+    }
+    return toks;
+  }
+
+  function compileExpr(src) {
+    if (!src || !src.trim()) return function() { return true; };
+    var toks = tokenizeExpr(src), pos = 0;
+    function peek() { return toks[pos]; }
+    function eat(v) { var t = toks[pos]; if (!t || (v && t.v !== v)) throw new Error('Expected ' + v); pos++; return t; }
+
+    function parseOr() {
+      var l = parseAnd();
+      while (peek() && peek().t === 'op' && peek().v === 'or') {
+        pos++; var r = parseAnd();
+        l = (function(a, b) { return function(env) { var av = a(env); return luaTruthy(av) ? av : b(env); }; })(l, r);
+      }
+      return l;
+    }
+    function parseAnd() {
+      var l = parseCmp();
+      while (peek() && peek().t === 'op' && peek().v === 'and') {
+        pos++; var r = parseCmp();
+        l = (function(a, b) { return function(env) { var av = a(env); return luaTruthy(av) ? b(env) : av; }; })(l, r);
+      }
+      return l;
+    }
+    function parseCmp() {
+      var l = parseBor();
+      while (peek() && peek().t === 'op' && ['==','~=','<','<=','>','>=','=~','!~'].indexOf(peek().v) >= 0) {
+        var op = eat().v, r = parseBor();
+        l = (function(a, b, o) {
+          return function(env) {
+            var x = a(env), y = b(env);
+            if (o === '==') return x === y;
+            if (o === '~=') return x !== y;
+            if (o === '=~') { try { return new RegExp(String(y)).test(String(x)); } catch (e) { return false; } }
+            if (o === '!~') { try { return !new RegExp(String(y)).test(String(x)); } catch (e) { return false; } }
+            if (x === null || x === undefined || y === null || y === undefined) return false;
+            if (o === '<') return x < y;
+            if (o === '<=') return x <= y;
+            if (o === '>') return x > y;
+            if (o === '>=') return x >= y;
+            return false;
+          };
+        })(l, r, op);
+      }
+      return l;
+    }
+    function parseBor() {
+      var l = parseBand();
+      while (peek() && peek().t === 'op' && peek().v === '|') {
+        pos++; var r = parseBand();
+        l = (function(a, b) { return function(env) { return (a(env) | b(env)); }; })(l, r);
+      }
+      return l;
+    }
+    function parseBand() {
+      var l = parseAdd();
+      while (peek() && peek().t === 'op' && peek().v === '&') {
+        pos++; var r = parseAdd();
+        l = (function(a, b) { return function(env) { return (a(env) & b(env)); }; })(l, r);
+      }
+      return l;
+    }
+    function parseAdd() {
+      var l = parseMul();
+      while (peek() && peek().t === 'op' && (peek().v === '+' || peek().v === '-')) {
+        var op = eat().v, r = parseMul();
+        l = (function(a, b, o) { return function(env) { return o === '+' ? (a(env) + b(env)) : (a(env) - b(env)); }; })(l, r, op);
+      }
+      return l;
+    }
+    function parseMul() {
+      var l = parseUnary();
+      while (peek() && peek().t === 'op' && (peek().v === '*' || peek().v === '/')) {
+        var op = eat().v, r = parseUnary();
+        l = (function(a, b, o) { return function(env) { return o === '*' ? (a(env) * b(env)) : (a(env) / b(env)); }; })(l, r, op);
+      }
+      return l;
+    }
+    function parseUnary() {
+      if (peek() && peek().t === 'op' && peek().v === 'not') {
+        pos++; var u = parseUnary();
+        return function(env) { return !luaTruthy(u(env)); };
+      }
+      if (peek() && peek().t === 'op' && peek().v === '-') {
+        pos++; var u2 = parseUnary();
+        return function(env) { return -u2(env); };
+      }
+      return parsePrimary();
+    }
+    function parsePrimary() {
+      var t = peek();
+      if (!t) throw new Error('Unexpected end of expression');
+      if (t.t === 'op' && t.v === '(') {
+        pos++; var inner = parseOr(); eat(')'); return inner;
+      }
+      if (t.t === 'num' || t.t === 'str' || t.t === 'bool' || t.t === 'nil') {
+        pos++; var val = t.v; return function() { return val; };
+      }
+      if (t.t === 'tag') {
+        pos++; var tn = t.v; return function(env) { return env.tag ? env.tag(tn) : null; };
+      }
+      if (t.t === 'id') {
+        pos++; var name = t.v;
+        // Function call
+        if (peek() && peek().t === 'op' && peek().v === '(') {
+          pos++;
+          var args = [];
+          if (!(peek() && peek().t === 'op' && peek().v === ')')) {
+            for (;;) {
+              if (name === 'exists' && peek() && peek().t === 'tag') {
+                var tk = eat().v;
+                args.push((function(k) { return function() { return k; }; })(tk));
+              } else {
+                args.push(parseOr());
+              }
+              if (peek() && peek().t === 'op' && peek().v === ',') { pos++; continue; }
+              break;
+            }
+          }
+          eat(')');
+          return function(env) {
+            var fn = env[name];
+            if (typeof fn !== 'function') throw new Error('Unknown function: ' + name);
+            return fn.apply(null, args.map(function(a) { return a(env); }));
+          };
+        }
+        // flag.NAME sugar
+        if (name.indexOf('flag.') === 0) {
+          var fk = name.slice(5);
+          if (FLAG_BITS[fk]) {
+            var bit = FLAG_BITS[fk];
+            return function(env) { return (env.flags & bit); };
+          }
+        }
+        // Dotted access (read.x, pile.x, a.0)
+        if (name.indexOf('.') > 0) {
+          var parts = name.split('.');
+          if (parts.length === 2 && /^[acgtnACGTN]$/.test(parts[0]) && /^[0-3]$/.test(parts[1])) {
+            var flat = parts[0].toLowerCase() + parts[1];
+            return function(env) { return env[flat]; };
+          }
+          return function(env) {
+            var cur = env;
+            for (var pi = 0; pi < parts.length; pi++) {
+              if (cur === null || cur === undefined) return null;
+              cur = cur[parts[pi]];
+            }
+            return cur;
+          };
+        }
+        return function(env) { return (name in env) ? env[name] : null; };
+      }
+      throw new Error('Unexpected token: ' + t.v);
+    }
+
+    var ast = parseOr();
+    if (pos < toks.length) throw new Error('Unexpected token: ' + toks[pos].v);
+    return ast;
+  }
+
+  function classifyReadExpr(src) {
+    if (!src || !src.trim()) return { fast: true, perBase: false };
+    var perBase = /\b(qpos|QPOS|bq|BQ|baseq|base|BASE|ref|REF|ref_base|dist5|dist3|DIST5|DIST3|distance_from_5prime|distance_from_3prime)\b/.test(src);
+    var hasLuaOnly = /\[[A-Za-z0-9]{2}\]|\b(tag|exists|re_match|re_find|slen|smin|smax|savg|n5|n3|rname|qname|seq|qual|read\.|return)\b|=~|!~|\band\s+[0-3]\s+or\b/.test(src);
+    return { fast: !hasLuaOnly, perBase: perBase };
+  }
+  function classifyPileExpr(src) {
+    if (!src || !src.trim()) return { fast: true };
+    var hasLuaOnly = /\b(pile\.|re_match|round|int|math\.|return)\b|=~|!~/.test(src);
+    return { fast: !hasLuaOnly };
+  }
+
+  function runPlayground() {
+    var eSrc = document.getElementById('pg-e').value;
+    var pSrc = document.getElementById('pg-p').value;
+    var fmtSrc = document.getElementById('pg-fmt').value;
+    var hdrSrc = document.getElementById('pg-hdr').value;
+    var strandless = document.getElementById('pg-strandless').checked;
+    var targetBase = document.getElementById('pg-target').value;
+    var pad = Math.max(0, Math.min(4, parseInt(document.getElementById('pg-pad').value, 10) || 0));
+    var engine = document.getElementById('pg-engine').value;
+    var errEl = document.getElementById('pg-error');
+    errEl.textContent = '';
+
+    // Badges
+    var ec = classifyReadExpr(eSrc);
+    document.getElementById('pg-e-badges').innerHTML = eSrc.trim()
+      ? '<span class="eng-badge ' + (ec.fast ? 'eng-fast' : 'eng-lua') + '">' + (ec.fast ? 'C Bytecode' : 'Lua 5.4') + '</span>'
+        + '<span class="eng-badge ' + (ec.perBase ? 'eng-base' : 'eng-const') + '">' + (ec.perBase ? 'per-base' : 'read-const') + '</span>'
+      : '<span class="eng-badge eng-fast">no filter</span>';
+
+    var pc = classifyPileExpr(pSrc);
+    document.getElementById('pg-p-badges').innerHTML = pSrc.trim()
+      ? '<span class="eng-badge ' + (pc.fast ? 'eng-fast' : 'eng-lua') + '">' + (pc.fast ? 'C Bytecode' : 'Lua 5.4') + '</span>'
+      : '<span class="eng-badge eng-fast">no filter</span>';
+
+    // CLI preview
+    var cli = ['countmut -i in.bam -r ref.fa -o out.tsv'];
+    if (engine !== 'auto') cli.push('--engine ' + engine);
+    if (strandless) cli.push('--strandless');
+    if (targetBase) cli.push('--target-base ' + targetBase);
+    if (pad > 0 && (fmtSrc.trim() || pSrc.indexOf('motif') >= 0)) cli.push('--motif-pad ' + pad);
+    if (eSrc.trim()) cli.push('-e "' + eSrc.replace(/"/g, '\\"') + '"');
+    if (pSrc.trim()) cli.push('-p "' + pSrc.replace(/"/g, '\\"') + '"');
+    if (fmtSrc.trim()) cli.push('--output-format "' + fmtSrc.replace(/"/g, '\\"') + '"');
+    if (hdrSrc.trim() && fmtSrc.trim()) cli.push('--fmt-header "' + hdrSrc.replace(/"/g, '\\"') + '"');
+    document.getElementById('pg-cli').textContent = cli.join(' \\\n  ');
+
+    // Compile evaluators (zero eval / CSP-safe)
+    var evalE, evalP;
+    try {
+      evalE = compileExpr(eSrc);
+      evalP = compileExpr(pSrc);
+    } catch (ex) {
+      errEl.textContent = 'Syntax error: ' + ex.message;
+      return;
+    }
+
+    // Evaluate reads per position with mate-overlap dedup
+    var baseIdx = { A:0, C:1, G:2, T:3, N:4 };
+    var sites = [];
+    for (var pos = 0; pos < PG_REF.length; pos++) {
+      sites.push({ '+': [[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]], '-': [[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]] });
+    }
+    var cellStates = PG_READS.map(function(r) { return new Array(r.seq.length).fill('drop'); });
+
+    for (var pos = 0; pos < PG_REF.length; pos++) {
+      var winners = {};
+      PG_READS.forEach(function(r, ri) {
+        if (pos < r.start || pos >= r.start + r.seq.length) return;
+        var qpos = pos - r.start;
+        var lq = r.seq.length;
+        var rev = (r.flag & 16) !== 0;
+        var s = bioStrand(r.flag);
+        var sSign = s === '+' ? 1 : -1;
+        var bCh = r.seq[qpos];
+        var refCh = PG_REF[pos];
+        var bq = r.bq[qpos];
+        var d5 = rev ? (lq - qpos) : qpos;
+        var d3 = rev ? qpos : (lq - qpos);
+        var tagFn = function(k) { return (k in r.tags) ? r.tags[k] : null; };
+        var existsFn = function(k) { return (k in r.tags); };
+        var reFn = function(str, pat) { try { return new RegExp(pat).test(String(str)); } catch (e) { return false; } };
+        var readObj = { mapq: r.mapq, bq: bq, qpos: qpos, qlen: lq, flags: r.flag, strand: sSign, base: bCh, ref: refCh, dist5: d5, dist3: d3, rname: r.rname, qname: r.qname };
+        var readEnv = {
+          mapq: r.mapq, MAPQ: r.mapq, mapping_quality: r.mapq,
+          bq: bq, BQ: bq, baseq: bq, qpos: qpos, QPOS: qpos,
+          qlen: lq, length: lq, LEN: lq,
+          flag: r.flag, flags: r.flag, FLAGS: r.flag,
+          strand: sSign, STRAND: sSign,
+          base: bCh, BASE: bCh, ref: refCh, REF: refCh, ref_base: refCh,
+          dist5: d5, DIST5: d5, distance_from_5prime: d5,
+          dist3: d3, DIST3: d3, distance_from_3prime: d3,
+          rname: r.rname, qname: r.qname, seq: r.seq,
+          PAIRED:1, PROPER_PAIR:2, UNMAP:4, MUNMAP:8, REVERSE:16, MREVERSE:32,
+          READ1:64, READ2:128, SECONDARY:256, QCFAIL:512, DUP:1024, SUPPLEMENTARY:2048,
+          tag: tagFn, exists: existsFn, re_match: reFn, re_find: reFn,
+          slen: function(v) { return String(v || '').length; },
+          read: readObj
+        };
+        var res;
+        try { res = evalE(readEnv); } catch (ex) { res = false; }
+        var slot = -1;
+        if (res === true) slot = 0;
+        else if (typeof res === 'number' && Number.isInteger(res) && res >= 0 && res < 4) slot = res;
+        if (slot < 0) { cellStates[ri][qpos] = 'drop'; return; }
+
+        var r1 = (r.flag & 64) ? 1 : 0;
+        var prev = winners[r.qname];
+        var isBetter = !prev || r.mapq > prev.mapq || (r.mapq === prev.mapq && (r1 > prev.r1 || (r1 === prev.r1 && bq > prev.bq)));
+        if (isBetter) {
+          if (prev) cellStates[prev.ri][prev.qpos] = 'dedup';
+          winners[r.qname] = { ri: ri, qpos: qpos, mapq: r.mapq, r1: r1, bq: bq, strand: s, base: bCh, slot: slot };
+          cellStates[ri][qpos] = 'g' + slot;
+        } else {
+          cellStates[ri][qpos] = 'dedup';
+        }
+      });
+      Object.keys(winners).forEach(function(qn) {
+        var w = winners[qn];
+        sites[pos][w.strand][w.slot][baseIdx[w.base]]++;
+      });
+    }
+
+    // Draw live alignment track SVG
+    var svg = document.getElementById('pg-track-svg');
+    svg.innerHTML = '';
+    var colX = 195, colW = 64;
+    txt('chr1 Ref', { x: 14, y: 31, 'font-size': 11.5, 'font-weight': 700, fill: 'var(--cm-muted)' }, svg);
+    for (var pos = 0; pos < 10; pos++) {
+      var x = colX + pos * colW;
+      el('rect', { x: x, y: 14, width: colW - 6, height: 24, rx: 5, fill: 'var(--cm-bg-soft)', stroke: 'var(--cm-border-strong)' }, svg);
+      txt((pos + 1) + ':' + PG_REF[pos], { x: x + (colW - 6) / 2, y: 30, 'text-anchor': 'middle', 'font-family': 'var(--cm-font-mono)', 'font-size': 11, 'font-weight': 800, fill: 'var(--cm-heading)' }, svg);
+    }
+    PG_READS.forEach(function(r, ri) {
+      var y = 48 + ri * 28;
+      var s = bioStrand(r.flag);
+      txt(r.qname + ' (' + s + ')', { x: 14, y: y + 16, 'font-family': 'var(--cm-font-mono)', 'font-size': 11, 'font-weight': 700, fill: 'var(--cm-heading)' }, svg);
+      txt('MQ' + r.mapq + ' NS=' + r.tags.NS, { x: 112, y: y + 16, 'font-family': 'var(--cm-font-mono)', 'font-size': 9.5, fill: 'var(--cm-faint)' }, svg);
+      for (var k = 0; k < r.seq.length; k++) {
+        var bx = colX + (r.start + k) * colW;
+        var st = cellStates[ri][k];
+        var fill = 'var(--cm-rose-ghost)', stroke = 'var(--cm-rose)', tf = 'var(--cm-rose)', op = 0.45;
+        if (st === 'g0') { fill = 'rgba(16,185,129,0.18)'; stroke = '#10b981'; tf = 'var(--cm-heading)'; op = 1; }
+        else if (st === 'g1') { fill = 'var(--cm-sky-ghost)'; stroke = 'var(--cm-sky)'; tf = 'var(--cm-sky)'; op = 1; }
+        else if (st === 'g2' || st === 'g3') { fill = 'var(--cm-violet-ghost)'; stroke = 'var(--cm-violet)'; tf = 'var(--cm-violet)'; op = 1; }
+        else if (st === 'dedup') { fill = 'var(--cm-accent-ghost)'; stroke = 'var(--cm-accent)'; tf = 'var(--cm-accent)'; op = 0.72; }
+        el('rect', { x: bx + 2, y: y, width: colW - 10, height: 22, rx: 4, fill: fill, stroke: stroke, 'stroke-width': 1.2, 'stroke-dasharray': st === 'dedup' ? '3 2' : '', opacity: op }, svg);
+        txt(r.seq[k] + (st === 'g1' ? '¹' : ''), { x: bx + (colW - 6) / 2, y: y + 15, 'text-anchor': 'middle', 'font-family': 'var(--cm-font-mono)', 'font-size': 11.5, 'font-weight': 700, fill: tf, opacity: op }, svg);
+      }
+    });
+
+    // Build output rows
+    var roundFn = function(v, n) { var f = Math.pow(10, n || 0); return isNaN(v) ? 'nan' : (Math.round(v * f) / f); };
+    var intFn = function(v) { return Math.trunc(v); };
+    function motifAt(pos, isMinus) {
+      var m = '';
+      for (var k = pos - pad; k <= pos + pad; k++) m += (k < 0 || k >= PG_REF.length) ? 'N' : PG_REF[k];
+      return isMinus ? rcStr(m) : m;
+    }
+
+    var rows = [];
+    for (var pos = 0; pos < PG_REF.length; pos++) {
+      var refCh = PG_REF[pos];
+      var scopes = strandless ? ['both'] : ['+', '-'];
+      scopes.forEach(function(sc) {
+        if (!strandless && targetBase) {
+          var sref = (sc === '+') ? refCh : rcBase(refCh);
+          if (sref !== targetBase) return;
+        }
+        var mat = [[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]];
+        var tot = [0,0,0,0,0];
+        var strList = (sc === 'both') ? ['+', '-'] : [sc];
+        strList.forEach(function(st) {
+          for (var c = 0; c < 4; c++) for (var b = 0; b < 5; b++) {
+            mat[c][b] += sites[pos][st][c][b];
+            tot[b] += sites[pos][st][c][b];
+          }
+        });
+        var depth = tot[0] + tot[1] + tot[2] + tot[3] + tot[4];
+        if (depth === 0) return;
+        var baseStr = (sc === '+') ? refCh : (sc === '-' ? rcBase(refCh) : ((refCh === 'A' || refCh === 'T') ? 'A' : refCh));
+        var mot = motifAt(pos, sc === '-');
+        var scode = (sc === '+') ? 1 : (sc === '-' ? -1 : 0);
+        var pileObj = { chrom:'chr1', pos:pos, ref:refCh, base:baseStr, depth:depth, a:tot[0], c:tot[1], g:tot[2], t:tot[3], n:tot[4], motif:mot, strand:sc === 'both' ? '' : sc };
+        var pileEnv = {
+          chrom:'chr1', pos:pos, POS:pos, ref:refCh, REF:refCh, ref_base:refCh,
+          base:baseStr, BASE:baseStr, depth:depth, DEPTH:depth,
+          a:tot[0], c:tot[1], g:tot[2], t:tot[3], n:tot[4],
+          A:tot[0], C:tot[1], G:tot[2], T:tot[3], N:tot[4],
+          a0:mat[0][0], a1:mat[1][0], a2:mat[2][0], a3:mat[3][0],
+          c0:mat[0][1], c1:mat[1][1], c2:mat[2][1], c3:mat[3][1],
+          g0:mat[0][2], g1:mat[1][2], g2:mat[2][2], g3:mat[3][2],
+          t0:mat[0][3], t1:mat[1][3], t2:mat[2][3], t3:mat[3][3],
+          n0:mat[0][4], n1:mat[1][4], n2:mat[2][4], n3:mat[3][4],
+          motif:mot, strand:sc === 'both' ? '' : sc, strand_code:scode,
+          round:roundFn, int:intFn, pile:pileObj
+        };
+        var keep = true;
+        try { keep = luaTruthy(evalP(pileEnv)); } catch (ex) { keep = false; }
+        if (!keep) return;
+
+        if (fmtSrc.trim()) {
+          var expanded = fmtSrc.replace(/\\t/g, '\t').replace(/\{\{/g, '\uE000').replace(/\}\}/g, '\uE001');
+          var line = expanded.replace(/\{([^}]+)\}/g, function(_, expr) {
+            try {
+              var fn = compileExpr(expr);
+              var v = fn(pileEnv);
+              return (v === null || v === undefined || v === false) ? '' : String(v);
+            } catch (ex) { return 'ERR'; }
+          }).replace(/\uE000/g, '{').replace(/\uE001/g, '}');
+          rows.push(line.split('\t'));
+        } else if (strandless) {
+          rows.push(['chr1', pos + 1, refCh, depth, tot[0], tot[1], tot[2], tot[3], tot[4]]);
+        } else {
+          rows.push(['chr1', pos + 1, sc, refCh, depth, tot[0], tot[1], tot[2], tot[3], tot[4]]);
+        }
+      });
+    }
+
+    var tbl = document.getElementById('pg-out-table');
+    var headers = fmtSrc.trim()
+      ? (hdrSrc.trim() ? hdrSrc.replace(/\\t/g, '\t').split('\t') : (rows[0] ? rows[0].map(function(_, i) { return 'col' + (i + 1); }) : ['output']))
+      : (strandless ? ['chrom','pos','ref','depth','a','c','g','t','n'] : ['chrom','pos','strand','ref','depth','a','c','g','t','n']);
+    var html = '<thead><tr>' + headers.map(function(h) { return '<th>' + h + '</th>'; }).join('') + '</tr></thead><tbody>';
+    if (!rows.length) {
+      html += '<tr><td colspan="' + headers.length + '" style="text-align:center;color:var(--cm-muted);padding:16px;">No sites pass the current -e / -p filters.</td></tr>';
+    } else {
+      rows.forEach(function(r) {
+        html += '<tr>' + r.map(function(c) { return '<td class="mono">' + String(c).replace(/</g, '&lt;') + '</td>'; }).join('') + '</tr>';
+      });
+    }
+    html += '</tbody>';
+    tbl.innerHTML = html;
+  }
+
+  function applyPreset(name) {
+    var p = PRESETS[name];
+    document.getElementById('pg-e').value = p.e;
+    document.getElementById('pg-p').value = p.p;
+    document.getElementById('pg-fmt').value = p.fmt;
+    document.getElementById('pg-hdr').value = p.hdr;
+    document.getElementById('pg-strandless').checked = p.strandless;
+    document.getElementById('pg-target').value = p.target;
+    document.getElementById('pg-pad').value = p.pad;
+    document.getElementById('pg-engine').value = p.engine;
+    document.querySelectorAll('#pg-presets .preset-chip').forEach(function(b) {
+      b.classList.toggle('is-active', b.getAttribute('data-preset') === name);
+    });
+    runPlayground();
+  }
+
+  document.querySelectorAll('#pg-presets .preset-chip').forEach(function(b) {
+    b.addEventListener('click', function() { applyPreset(b.getAttribute('data-preset')); });
+  });
+  ['pg-e','pg-p','pg-fmt','pg-hdr','pg-strandless','pg-target','pg-pad','pg-engine'].forEach(function(id) {
+    document.getElementById(id).addEventListener('input', runPlayground);
+    document.getElementById(id).addEventListener('change', runPlayground);
+  });
+  document.getElementById('pg-copy-cli').addEventListener('click', function(e) {
+    var text = document.getElementById('pg-cli').textContent;
+    navigator.clipboard && navigator.clipboard.writeText(text);
+    e.target.textContent = 'Copied!';
+    setTimeout(function() { e.target.textContent = 'Copy CLI'; }, 1200);
+  });
+
+  applyPreset('qc');
+})();
+</script>
+</body>
+</html>

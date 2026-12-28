@@ -24,6 +24,9 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #include <htslib/sam.h>
 #ifndef bam_pe32
@@ -50,26 +53,29 @@ static inline uint32_t bam_pe32(const void *p) { uint32_t v; memcpy(&v, p, 4); r
 #define BAM_FQCFAIL 512
 #endif
 
-/* nt16 nucleotide codes -> base index (0=A,1=C,2=G,3=T,4=N) */
-static int nt16_index(uint8_t b) {
-    switch (b) {
-    case 1: return 0;  /* A */
-    case 2: return 1;  /* C */
-    case 4: return 2;  /* G */
-    case 8: return 3;  /* T */
-    case 15: return 4; /* N */
-    default: return 4;
-    }
-}
+/* nt16 nucleotide codes -> base index (0=A,1=C,2=G,3=T,4=N), branchless LUT */
+static const uint8_t NT16_LUT[16] = {
+    4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4
+};
+static inline int nt16_index(uint8_t b) { return NT16_LUT[b & 15]; }
 
 /* biological strand: 0 = '+', 1 = '-' */
-static int bio_strand(const bam1_t *b) {
+static inline int bio_strand(const bam1_t *b) {
     int rev = bam_is_rev(b);
     if (b->core.flag & BAM_FPAIRED) {
         if (b->core.flag & BAM_FREAD1) return rev ? 1 : 0;
         return rev ? 0 : 1;
     }
     return rev ? 1 : 0;
+}
+
+/* Fast non-negative integer -> ASCII writer (avoids fprintf overhead on hot path) */
+static inline char *put_u64(char *p, uint64_t v) {
+    if (v < 10) { *p++ = (char)('0' + v); return p; }
+    char tmp[24]; int n = 0;
+    while (v) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n) *p++ = tmp[--n];
+    return p;
 }
 
 /* Read (R1/R2) query-end trimming, in addition to the fragment 5'/3' trim.
@@ -143,7 +149,7 @@ static int read_bam(void *data, bam1_t *b) {
     return ret;
 }
 
-KHASH_INIT(qn, char *, int, 1, kh_str_hash_func, kh_str_hash_equal)
+KHASH_INIT(qn, const char *, int, 1, kh_str_hash_func, kh_str_hash_equal)
 
 /* -e read-constant memo for the pileup engine, keyed by the pileup slot
  * pointer (p->b): htslib keeps the same bam1_t for one read across all the
@@ -166,7 +172,7 @@ void bed_destroy(void *_h);
 /* per-worker reusable state */
 typedef struct {
     khash_t(qn) *kh;
-    int *sel, *mapq_a, *r1_a, *q_a, *g_a, sel_cap;
+    int *sel, *mapq_a, *r1_a, *q_a, *g_a, *s_a, sel_cap;
     char *motif_buf;      /* reference-forward motif window (per-site) */
     char *motif_rc_buf;   /* reverse-complemented copy for the minus-strand row */
     char *chr_seq; int chr_len, last_tid;
@@ -181,17 +187,20 @@ static void worker_init(worker_t *w, const char *bam, const char *fa, int pad,
                         const char *bedfile, const char *exclude,
                         const char *read_expr, const char *pile_expr,
                         const char *output_expr, htsThreadPool *tpool) {
+    if (pad < 0) pad = 0;
     w->kh = kh_init(qn);
-    w->sel = w->mapq_a = w->r1_a = w->q_a = w->g_a = NULL;
+    w->sel = w->mapq_a = w->r1_a = w->q_a = w->g_a = w->s_a = NULL;
     w->sel_cap = 0;
     w->motif_buf = (char *)malloc(2 * pad + 2);
     w->motif_rc_buf = (char *)malloc(2 * pad + 2);
     w->chr_seq = NULL; w->chr_len = 0; w->last_tid = -1;
     w->fp = sam_open(bam, "r");
-    hts_set_fai_filename(w->fp, fa);
-    if (tpool) hts_set_thread_pool(w->fp, tpool);   /* shared CRAM decode pool */
-    hts_set_threads(w->fp, 2);   /* CRAM decode needs the reference */
-    w->idx = sam_index_load(w->fp, bam);
+    if (w->fp) {
+        hts_set_fai_filename(w->fp, fa);
+        if (tpool) hts_set_thread_pool(w->fp, tpool);   /* shared CRAM decode pool */
+        else hts_set_threads(w->fp, 2);
+    }
+    w->idx = w->fp ? sam_index_load(w->fp, bam) : NULL;
     w->fai = fai_load(fa);
     w->inc_bed = bedfile ? bed_read(bedfile) : NULL;
     w->exc_bed = exclude ? bed_read(exclude) : NULL;
@@ -205,6 +214,7 @@ static void worker_free(worker_t *w) {
     if (w->r1_a) free(w->r1_a);
     if (w->q_a) free(w->q_a);
     if (w->g_a) free(w->g_a);
+    if (w->s_a) free(w->s_a);
     if (w->motif_buf) free(w->motif_buf);
     if (w->motif_rc_buf) free(w->motif_rc_buf);
     if (w->chr_seq) free(w->chr_seq);
@@ -391,21 +401,50 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
         return;
     }
     if (cfg->out == CM_OUT_COMPOSITION) {
+        const char *cname = hdr->target_name[tid];
+        size_t clen = strlen(cname);
+        char line[512];
         if (!cfg->strandless) {
             for (int s = 0; s < 2; ++s) {
                 if (s == 0 && !emit_plus) continue;
                 if (s == 1 && !emit_minus) continue;
+                if (cfg->target_base >= 0) {
+                    char sref = (s == 0) ? ref_ch : rc_nt(ref_ch);
+                    if (base_to_index(sref) != cfg->target_base) continue;
+                }
                 int cnt[5] = {0};
                 for (int c = 0; c < CM_CAT_MAX; ++c)
                     for (int b = 0; b < 5; ++b) cnt[b] += site->cnt[s][c][b];
                 int dep = cnt[0]+cnt[1]+cnt[2]+cnt[3]+cnt[4];
                 int t_ins = site->ins[s], t_del = site->del[s], t_rs = site->refskip[s], t_fl = site->fail[s];
                 if (dep + t_rs + t_del + t_ins + t_fl == 0) continue;
-                fprintf(fp, "%s\t%d\t%c\t%c\t%d\t%d\t%d\t%d\t%d\t%d",
-                        hdr->target_name[tid], (int)pos + 1, s ? '-' : '+', ref_ch, dep,
-                        cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
-                if (cfg->count_indels) fprintf(fp, "\t%d\t%d\t%d\t%d", t_ins, t_del, t_rs, t_fl);
-                fputc('\n', fp);
+                if (clen < 256) {
+                    char *p = line;
+                    memcpy(p, cname, clen); p += clen;
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)(pos + 1));
+                    *p++ = '\t'; *p++ = s ? '-' : '+';
+                    *p++ = '\t'; *p++ = ref_ch;
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)dep);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[0]);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[1]);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[2]);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[3]);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[4]);
+                    if (cfg->count_indels) {
+                        *p++ = '\t'; p = put_u64(p, (uint64_t)t_ins);
+                        *p++ = '\t'; p = put_u64(p, (uint64_t)t_del);
+                        *p++ = '\t'; p = put_u64(p, (uint64_t)t_rs);
+                        *p++ = '\t'; p = put_u64(p, (uint64_t)t_fl);
+                    }
+                    *p++ = '\n';
+                    fwrite(line, 1, (size_t)(p - line), fp);
+                } else {
+                    fprintf(fp, "%s\t%lld\t%c\t%c\t%d\t%d\t%d\t%d\t%d\t%d",
+                            cname, (long long)(pos + 1), s ? '-' : '+', ref_ch, dep,
+                            cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
+                    if (cfg->count_indels) fprintf(fp, "\t%d\t%d\t%d\t%d", t_ins, t_del, t_rs, t_fl);
+                    fputc('\n', fp);
+                }
             }
         } else {
             int cnt[5] = {0}; int t_ins = 0, t_del = 0, t_rs = 0, t_fl = 0;
@@ -421,10 +460,31 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
             }
             int dep = cnt[0]+cnt[1]+cnt[2]+cnt[3]+cnt[4];
             if (dep + t_rs + t_del + t_ins + t_fl == 0) return;
-            fprintf(fp, "%s\t%d\t%c\t%d\t%d\t%d\t%d\t%d\t%d",
-                    hdr->target_name[tid], (int)pos + 1, ref_ch, dep, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
-            if (cfg->count_indels) fprintf(fp, "\t%d\t%d\t%d\t%d", t_ins, t_del, t_rs, t_fl);
-            fputc('\n', fp);
+            if (clen < 256) {
+                char *p = line;
+                memcpy(p, cname, clen); p += clen;
+                *p++ = '\t'; p = put_u64(p, (uint64_t)(pos + 1));
+                *p++ = '\t'; *p++ = ref_ch;
+                *p++ = '\t'; p = put_u64(p, (uint64_t)dep);
+                *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[0]);
+                *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[1]);
+                *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[2]);
+                *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[3]);
+                *p++ = '\t'; p = put_u64(p, (uint64_t)cnt[4]);
+                if (cfg->count_indels) {
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)t_ins);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)t_del);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)t_rs);
+                    *p++ = '\t'; p = put_u64(p, (uint64_t)t_fl);
+                }
+                *p++ = '\n';
+                fwrite(line, 1, (size_t)(p - line), fp);
+            } else {
+                fprintf(fp, "%s\t%lld\t%c\t%d\t%d\t%d\t%d\t%d\t%d",
+                        cname, (long long)(pos + 1), ref_ch, dep, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4]);
+                if (cfg->count_indels) fprintf(fp, "\t%d\t%d\t%d\t%d", t_ins, t_del, t_rs, t_fl);
+                fputc('\n', fp);
+            }
         }
     } else { /* allele */
         int cnt[5] = {0};
@@ -441,11 +501,11 @@ static void emit_site(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FILE *f
         if (cfg->vcf) {
             if (best < 0) return;
             const char *alts = "ACGT";
-            fprintf(fp, "%s\t%d\t.\t%c\t%c\t.\tPASS\t.\tGT:AD\t0/1:%d,%d\n",
-                    hdr->target_name[tid], (int)pos + 1, ref_ch, alts[best], ref_n, bn);
+            fprintf(fp, "%s\t%lld\t.\t%c\t%c\t.\tPASS\t.\tGT:AD\t0/1:%d,%d\n",
+                    hdr->target_name[tid], (long long)(pos + 1), ref_ch, alts[best], ref_n, bn);
         } else {
-            fprintf(fp, "%s\t%d\t%c\t%d\t%d\t%c\t%d\n",
-                    hdr->target_name[tid], (int)pos + 1, ref_ch, dep, ref_n,
+            fprintf(fp, "%s\t%lld\t%c\t%d\t%d\t%c\t%d\n",
+                    hdr->target_name[tid], (long long)(pos + 1), ref_ch, dep, ref_n,
                     best < 0 ? '.' : "ACGT"[best], best < 0 ? 0 : bn);
         }
     }
@@ -465,8 +525,8 @@ static int expr_pile_apply_strands(cm_expr *x, const cm_config *cfg, worker_t *w
                                    int64_t pos, char ref_ch) {
     if (x == NULL || !cm_expr_has_pile(x)) return 3;   /* both strands */
     const char *motif = NULL;
-    if (w->chr_len > 0) {   /* motif window for -p/-o expressions (ref-forward) */
-        int mlen = cfg->pad * 2 + 1;
+    int mlen = cfg->pad * 2 + 1;
+    if (w->chr_len > 0 && w->chr_seq) {   /* motif window for -p/-o expressions (ref-forward) */
         for (int k2 = (int)pos - cfg->pad; k2 < (int)pos + cfg->pad + 1; ++k2) {
             w->motif_buf[k2 - ((int)pos - cfg->pad)] =
                 (k2 < 0 || k2 >= w->chr_len) ? 'N' : (char)toupper((unsigned char)w->chr_seq[k2]);
@@ -475,13 +535,36 @@ static int expr_pile_apply_strands(cm_expr *x, const cm_config *cfg, worker_t *w
         motif = w->motif_buf;
     }
     int refi = -1, muti = -1;   /* no ref/mut targets in the unified counter */
+    if (cfg->strandless || cfg->out == CM_OUT_ALLELE) {
+        int cnt[5] = {0};
+        int ins = 0, del = 0, rs = 0, fl = 0;
+        if (cfg->strand_process != CM_STRAND_REVERSE) {
+            for (int c = 0; c < CM_CAT_MAX; ++c)
+                for (int b = 0; b < 5; ++b) cnt[b] += site->cnt[0][c][b];
+            ins += site->ins[0]; del += site->del[0]; rs += site->refskip[0]; fl += site->fail[0];
+        }
+        if (cfg->strand_process != CM_STRAND_FORWARD) {
+            for (int c = 0; c < CM_CAT_MAX; ++c)
+                for (int b = 0; b < 5; ++b) cnt[b] += site->cnt[1][c][b];
+            ins += site->ins[1]; del += site->del[1]; rs += site->refskip[1]; fl += site->fail[1];
+        }
+        return cm_expr_pile(x, chrom, pos, ref_ch, motif, cnt, ins, del, rs, fl,
+                            refi, muti) ? 3 : 0;
+    }
     int mask = 0;
     for (int s = 0; s < 2; ++s) {
         int cnt[5] = {0};
         int ins = site->ins[s], del = site->del[s], rs = site->refskip[s], fl = site->fail[s];
         for (int c = 0; c < CM_CAT_MAX; ++c)
             for (int b = 0; b < 5; ++b) cnt[b] += site->cnt[s][c][b];
-        if (cm_expr_pile_strand(x, chrom, pos, ref_ch, motif, cnt, ins, del, rs, fl,
+        const char *mot_s = motif;
+        if (motif && s == 1) {
+            for (int k2 = 0; k2 < mlen; ++k2)
+                w->motif_rc_buf[k2] = rc_nt(motif[mlen - 1 - k2]);
+            w->motif_rc_buf[mlen] = 0;
+            mot_s = w->motif_rc_buf;
+        }
+        if (cm_expr_pile_strand(x, chrom, pos, ref_ch, mot_s, cnt, ins, del, rs, fl,
                                 refi, muti, s))
             mask |= (1 << s);
     }
@@ -491,12 +574,16 @@ static int expr_pile_apply_strands(cm_expr *x, const cm_config *cfg, worker_t *w
 /* Fetch + uppercase the chromosome sequence once per tid (instead of calling
  * toupper() on every per-base / per-position access).  Output is unchanged. */
 static void load_chr_seq(worker_t *w, bam_hdr_t *hdr, int tid) {
-    if (w->chr_seq) free(w->chr_seq);
+    if (w->chr_seq) { free(w->chr_seq); w->chr_seq = NULL; }
+    w->chr_len = 0;
     w->chr_seq = fai_fetch(w->fai, hdr->target_name[tid], &w->chr_len);
     w->last_tid = tid;
-    if (w->chr_seq)
+    if (w->chr_seq && w->chr_len > 0) {
         for (int i = 0; i < w->chr_len; ++i)
             w->chr_seq[i] = (char)toupper((unsigned char)w->chr_seq[i]);
+    } else {
+        w->chr_len = 0;
+    }
 }
 
 /* Count one interval [beg,end) of `tid` and write rows to fp. */
@@ -505,6 +592,7 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
     aux.fp = w->fp; aux.hdr = hdr;
     aux.beg = beg; aux.end = end;
     aux.itr = w->idx ? sam_itr_queryi(w->idx, tid, beg, end) : NULL;
+    if (w->idx && !aux.itr) return;
 
     int *n_plp = (int *)calloc(1, sizeof(int));
     const bam_pileup1_t **plp = (const bam_pileup1_t **)calloc(1, sizeof(void *));
@@ -515,10 +603,14 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
 
     int pos;
     site_t site;
+    const int has_re = (w->expr && cm_expr_has_read(w->expr));
+    const int rc_const = (has_re && cm_expr_read_constant(w->expr));
+    const int rc_perbase = (has_re && !rc_const);
+    const int check_sa = !(cfg->excl_flags & BAM_FSUPPLEMENTARY);
     while (bam_mplp_auto(mplp, &tid, &pos, n_plp, plp) > 0) {
         if (pos < beg || pos >= end) continue;
         if (w->last_tid != tid) load_chr_seq(w, hdr, tid);
-        if (w->chr_len == 0 || pos >= w->chr_len) continue;
+        if (!w->chr_seq || w->chr_len <= 0 || pos >= w->chr_len) continue;
         /* BED region restriction (pbr -b include / -x exclude) */
         if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], pos, pos + 1)) continue;
         if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], pos, pos + 1)) continue;
@@ -526,17 +618,50 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
         if (n == 0) continue;
         const char ref_ch = w->chr_seq[pos];   /* pre-uppercased */
 
-        if (n > w->sel_cap) {
-            w->sel = (int *)realloc(w->sel, n * sizeof(int));
-            w->mapq_a = (int *)realloc(w->mapq_a, n * sizeof(int));
-            w->r1_a = (int *)realloc(w->r1_a, n * sizeof(int));
-            w->q_a = (int *)realloc(w->q_a, n * sizeof(int));
-            w->g_a = (int *)realloc(w->g_a, n * sizeof(int));
-            w->sel_cap = n;
+        if (n == 1) {
+            /* Single-read fast path: no mate overlap possible, skip qname hash. */
+            site_zero(&site);
+            const bam_pileup1_t *p = &plp[0][0];
+            const bam1_t *b = p->b;
+            int s = bio_strand(b);
+            if (!((cfg->strand_process == CM_STRAND_FORWARD && s != 0)
+                  || (cfg->strand_process == CM_STRAND_REVERSE && s != 1))) {
+                if (read_fails(cfg, b)) {
+                    site.fail[s]++;
+                } else {
+                    int g = 0;
+                    if (rc_const) {
+                        g = expr_pass(w, b, hdr->target_name[tid],
+                                      (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                          ? hdr->target_name[b->core.mtid] : "",
+                                      s, 0, ref_ch);
+                    }
+                    if (g >= 0) {
+                        if (p->is_refskip) site.refskip[s]++;
+                        else if (p->is_del) site.del[s]++;
+                        else {
+                            if (p->indel > 0) site.ins[s]++;
+                            if (p->qpos >= 0 && p->qpos < b->core.l_qseq) {
+                                if (rc_perbase) {
+                                    g = cm_expr_route(w->expr, b, hdr->target_name[tid],
+                                                      (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                                          ? hdr->target_name[b->core.mtid] : "",
+                                                      p->qpos, s ? -1 : 1, ref_ch);
+                                }
+                                if (g >= 0) {
+                                    int base_i = ref_frame_base(b, (uint32_t)p->qpos);
+                                    site.cnt[s][g][base_i]++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            goto emit_plp_site;
         }
+
+        int any_ovl = 0;
         site_zero(&site);
-        memset(w->sel, 0, n * sizeof(int));
-        kh_clear(qn, w->kh);
         for (int i = 0; i < n; ++i) {
             const bam_pileup1_t *p = &plp[0][i];
             const bam1_t *b = p->b;
@@ -544,26 +669,63 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
             if (cfg->strand_process == CM_STRAND_FORWARD && s != 0) continue;
             if (cfg->strand_process == CM_STRAND_REVERSE && s != 1) continue;
             if (read_fails(cfg, b)) { site.fail[s]++; continue; }
-            if (p->is_refskip) { site.refskip[s]++; continue; }
-            if (p->is_del) { site.del[s]++; continue; }
-            if (p->qpos < 0 || p->qpos >= b->core.l_qseq) continue;
-            int qpos = p->qpos;
-            /* -e read router: returns the category slot (-1 = drop).  Evaluated
-             * once per read when read-constant via the exprc memo, else per
-             * aligned base (the same spot as the Python engine). */
-            int g = expr_pass(w, b, hdr->target_name[tid],
+            int g = 0;
+            if (rc_const) {
+                g = expr_pass(w, b, hdr->target_name[tid],
                               (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
                                   ? hdr->target_name[b->core.mtid] : "",
-                              s, qpos, ref_ch);
-            if (g < 0) continue;
+                              s, 0, ref_ch);
+                if (g < 0) continue;
+            }
+            if (p->is_refskip) { site.refskip[s]++; continue; }
+            if (p->is_del) { site.del[s]++; continue; }
+            if (p->indel > 0) { site.ins[s]++; }
+            if (p->qpos < 0 || p->qpos >= b->core.l_qseq) continue;
+            int qpos = p->qpos;
+            if (rc_perbase) {
+                g = cm_expr_route(w->expr, b, hdr->target_name[tid],
+                                  (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                      ? hdr->target_name[b->core.mtid] : "",
+                                  qpos, s ? -1 : 1, ref_ch);
+                if (g < 0) continue;
+            }
+            /* Solo-read fast path: if no mate (or supplementary) can cover
+             * `pos`, count directly without touching the per-column qname hash. */
+            uint32_t fl = b->core.flag;
+            int is_solo = !(fl & BAM_FSUPPLEMENTARY)
+                          && (!(fl & BAM_FPAIRED)
+                              || (fl & BAM_FMUNMAP)
+                              || (b->core.mtid >= 0 && b->core.mtid != b->core.tid)
+                              || (b->core.mpos >= 0 && pos < b->core.mpos))
+                          && !(check_sa && bam_get_l_aux(b) >= 5 && bam_aux_get(b, "SA") != NULL);
+            if (is_solo) {
+                int base_i = ref_frame_base(b, (uint32_t)qpos);
+                site.cnt[s][g][base_i]++;
+                continue;
+            }
+            if (!any_ovl) {
+                if (n > w->sel_cap) {
+                    w->sel = (int *)realloc(w->sel, n * sizeof(int));
+                    w->mapq_a = (int *)realloc(w->mapq_a, n * sizeof(int));
+                    w->r1_a = (int *)realloc(w->r1_a, n * sizeof(int));
+                    w->q_a = (int *)realloc(w->q_a, n * sizeof(int));
+                    w->g_a = (int *)realloc(w->g_a, n * sizeof(int));
+                    w->s_a = (int *)realloc(w->s_a, n * sizeof(int));
+                    w->sel_cap = n;
+                }
+                memset(w->sel, 0, n * sizeof(int));
+                kh_clear(qn, w->kh);
+                any_ovl = 1;
+            }
             w->g_a[i] = g;
+            w->s_a[i] = s;
             int mapq = (int)b->core.qual;
-            int r1 = (b->core.flag & BAM_FREAD1) ? 1 : 0;
+            int r1 = (fl & BAM_FREAD1) ? 1 : 0;
             int qual = (int)bam_get_qual(b)[qpos];
             const char *qname = bam_get_qname(b);
             khint_t k = kh_get(qn, w->kh, qname);
             if (k == kh_end(w->kh)) {
-                int ret; k = kh_put(qn, w->kh, (char *)qname, &ret);
+                int ret; k = kh_put(qn, w->kh, qname, &ret);
                 kh_val(w->kh, k) = i;
                 w->sel[i] = 1; w->mapq_a[i] = mapq; w->r1_a[i] = r1; w->q_a[i] = qual;
             } else {
@@ -578,21 +740,21 @@ static void count_interval(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, FI
             }
         }
 
-        for (int i = 0; i < n; ++i) {
-            if (!w->sel[i]) continue;
-            const bam_pileup1_t *p = &plp[0][i];
-            const bam1_t *b = p->b;
-            int s = bio_strand(b);
-            /* Reference-frame base: for a reverse read the stored SEQ is the
-             * reverse complement, so the base lives at SEQ index qlen-1-qpos
-             * and must be complemented (see ref_frame_base). */
-            int base_i = ref_frame_base(b, (uint32_t)p->qpos);
-            /* router-assigned category slot (0..CM_CAT_MAX-1); g_a set in
-             * the selection loop for every kept candidate. */
-            int cat = w->g_a[i];
-            if (cat < 0) cat = 0;                 /* defensive */
-            site.cnt[s][cat][base_i]++;
+        if (any_ovl) {
+            for (int i = 0; i < n; ++i) {
+                if (!w->sel[i]) continue;
+                const bam_pileup1_t *p = &plp[0][i];
+                const bam1_t *b = p->b;
+                int s = w->s_a[i];
+                int base_i = ref_frame_base(b, (uint32_t)p->qpos);
+                int cat = w->g_a[i];
+                if (cat < 0) cat = 0;
+                site.cnt[s][cat][base_i]++;
+            }
         }
+
+emit_plp_site:
+        ;
 
         /* ---------- emit ---------- */
         int emit_plus = cfg->strand_process != CM_STRAND_REVERSE;
@@ -643,7 +805,7 @@ static inline int posq_equal(posq_key a, posq_key b) {
     return a.pos == b.pos && a.qid == b.qid;
 }
 KHASH_INIT(posq, posq_key, int, 1, posq_hash, posq_equal)
-KHASH_INIT(qn2id, char *, int, 1, kh_str_hash_func, kh_str_hash_equal)
+KHASH_INIT(qn2id, const char *, int, 1, kh_str_hash_func, kh_str_hash_equal)
 
 /* pos -> sitemap slot; strong mixer (see the posq_hash note -- klib's low bits
  * are weak and the direct path inserts positions in monotonic order) */
@@ -668,32 +830,42 @@ typedef struct {
     int64_t *spos;
     site_t *st;
     int n, cap;
-    site_t *arr; int64_t arr_beg; int arr_len;   /* fast-dna dense array */
+    site_t *arr; uint64_t *tbits; int64_t arr_beg; int arr_len, n_twords, use_dense;
 } sitemap_t;
 
-static void sm_init(sitemap_t *m, int fast_dna, int64_t beg, int64_t end) {
-    m->pm = NULL; m->spos = NULL; m->st = NULL; m->n = m->cap = 0;
-    m->arr = NULL; m->arr_beg = beg; m->arr_len = 0;
-    if (fast_dna && end > beg) {
+static void sm_init(sitemap_t *m, int use_dense, int64_t beg, int64_t end) {
+    memset(m, 0, sizeof(*m));
+    m->arr_beg = beg;
+    if (use_dense && end > beg) {
+        m->use_dense = 1;
         m->arr_len = (int)(end - beg);
-        m->arr = (site_t *)calloc((size_t)m->arr_len, sizeof(site_t));
-        m->arr_beg = beg;
+        m->n_twords = (m->arr_len + 63) >> 6;
     } else {
         m->pm = kh_init(posi);
+    }
+}
+static inline void sm_ensure_arr(sitemap_t *m) {
+    if (__builtin_expect(!m->arr, 0)) {
+        m->arr = (site_t *)calloc((size_t)m->arr_len, sizeof(site_t));
+        m->tbits = (uint64_t *)calloc((size_t)m->n_twords, sizeof(uint64_t));
     }
 }
 static void sm_free(sitemap_t *m) {
     if (m->pm) kh_destroy(posi, m->pm);
     free(m->spos); free(m->st);
-    if (m->arr) free(m->arr);
+    free(m->arr); free(m->tbits);
     memset(m, 0, sizeof(*m));
 }
 /* NOTE: the returned pointer is only valid until the next sm_get() (a later
  * insert may realloc), so it must be used immediately and never retained. */
 static site_t *sm_get(sitemap_t *m, int64_t pos) {
-    if (m->arr) {
+    if (m->use_dense) {
         int64_t i = pos - m->arr_beg;
-        if (i >= 0 && i < m->arr_len) return &m->arr[i];
+        if (i >= 0 && i < m->arr_len) {
+            sm_ensure_arr(m);
+            m->tbits[i >> 6] |= 1ULL << (i & 63);
+            return &m->arr[i];
+        }
         return NULL;   /* out of region: caller should not hit this */
     }
     khint_t k = kh_get(posi, m->pm, pos);
@@ -759,33 +931,28 @@ static rw_w *posq_add(khash_t(posq) *h, rw_w *wins, int *wins_cap, int *wins_n,
  * qname id (resolved once per read).  Returns the (possibly reallocated) wins. */
 static rw_w *rw_add_base(worker_t *w, const cm_config *cfg, bam_hdr_t *hdr, int tid,
                          const bam1_t *b, int s, int64_t ref_pos, uint32_t qpos,
-                         int qid, int already_target, int direct, sitemap_t *sm,
+                         int qid, int read_slot, int direct, sitemap_t *sm,
                          khash_t(posq) *h, rw_w *wins, int *wins_cap, int *wins_n) {
     uint32_t qlen = b->core.l_qseq;
     if (qpos >= qlen) return wins;
     /* -e router: category slot (-1 = drop).  Read-constant -e is applied once
-     * per read by the caller (see count_interval_readwalk); here we route the
-     * per-base (non-read-constant) case only, which is what a bq/qpos-based
-     * router needs.  Default slot is 0. */
-    int rslot = 0;
+     * per read by the caller (yielding read_slot); here we route the per-base
+     * (non-read-constant) case only. */
+    int rslot = read_slot;
     if (w->expr && cm_expr_has_read(w->expr) && !cm_expr_read_constant(w->expr)) {
         rslot = cm_expr_route(w->expr, b, hdr->target_name[tid],
                               (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
                                   ? hdr->target_name[b->core.mtid] : "",
                               (int)qpos, s ? -1 : 1,
-                              (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
+                              (w->chr_seq && ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
         if (rslot < 0) return wins;
     }
-    /* Reference-frame base: for a reverse read the stored SEQ is the reverse
-     * complement, so the base lives at SEQ index qlen-1-qpos and must be
-     * complemented (see ref_frame_base).  Keying on the read's own orientation
-     * (bam_is_rev) is correct; the biological strand s differs for R2 in
-     * paired data. */
     int base_i = ref_frame_base(b, qpos);
     int qual = (int)bam_get_qual(b)[qpos];
     if (direct) {
         int cat = rslot;
-        sm_get(sm, ref_pos)->cnt[s][cat][base_i]++;
+        site_t *st = sm_get(sm, ref_pos);
+        if (st) st->cnt[s][cat][base_i]++;
         return wins;
     }
     int mapq = (int)b->core.qual;
@@ -918,8 +1085,13 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
     aux.fp = w->fp; aux.hdr = hdr;
     aux.beg = beg; aux.end = end;
     aux.itr = w->idx ? sam_itr_queryi(w->idx, tid, beg, end) : NULL;
+    if (w->idx && !aux.itr) return;
 
     if (w->last_tid != tid) load_chr_seq(w, hdr, tid);
+    if (!w->chr_seq || w->chr_len <= 0) {
+        if (aux.itr) bam_itr_destroy(aux.itr);
+        return;
+    }
 
     khash_t(posq) *h = kh_init(posq);
     khash_t(qn2id) *qnids = kh_init(qn2id);
@@ -927,16 +1099,16 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
     khash_t(dupeset) *dupe_qids = kh_init(dupeset);
     int qname_n = 0;
     rw_w *wins = NULL; int wins_cap = 0, wins_n = 0;
-    /* Dense fixed-array sitemap (O(1) index) is the default for strandless
-     * counting.  It supports the -e read filter: a simple "bq >= N" filter is
-     * applied as a fast integer check, any other -e expression is evaluated
-     * per base via the Lua router.  The general hash-map sitemap is used only
-     * when the counting needs motif/BED/target/indel features. */
-    int fast_dna = cfg->strandless &&
-                   !cfg->pile_expr && cfg->pad == 0 && !cfg->bedfile &&
-                   !cfg->exclude && cfg->target_base < 0 && !cfg->count_indels;
-    sitemap_t sm; sm_init(&sm, fast_dna, beg, end);
+    /* Universal dense O(1) array sitemap for intervals <= 500 kb (works for
+     * both stranded and strandless, with or without -p/motif/BED/indels). */
+    int use_dense = (end > beg && (end - beg) <= 500000);
+    int fast_dna = use_dense;
+    sitemap_t sm; sm_init(&sm, use_dense, beg, end);
     if (cfg->verbose && fast_dna) fprintf(stderr, "[countmut] fast-dna region %d:%d-%d\n", tid, beg, end);
+
+    const int has_read_expr = (w->expr && cm_expr_has_read(w->expr));
+    const int rc_const = (has_read_expr && cm_expr_read_constant(w->expr));
+    const int rc_perbase = (has_read_expr && !rc_const);
 
     bam1_t *b = bam_init1();
     int ret;
@@ -954,8 +1126,10 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                     if (rcur < end && rcur + len > beg) {
                         int64_t lo = rcur > beg ? rcur : beg;
                         int64_t hi = rcur + len < end ? rcur + len : end;
-                        for (int64_t p = lo; p < hi; ++p)
-                            sm_get(&sm, p)->fail[s]++;
+                        for (int64_t p = lo; p < hi; ++p) {
+                            site_t *st = sm_get(&sm, p);
+                            if (st) st->fail[s]++;
+                        }
                     }
                     rcur += len;
                 }
@@ -967,54 +1141,79 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
         if (qlen == 0) continue;
         const uint32_t *cig = bam_get_cigar(b);
 
-        /* Solo-vs-overlap for the overlap dedup: a base is "direct" (counted
-         * straight into the site) unless this read's mate can also cover it.
-         * Only single-end reads / mates on another contig are guaranteed solo
-         * (all-direct).  Overlapping mates with known geometry use the hybrid
-         * path; anything uncertain (mpos<0 / TLEN unusable) keeps the exact
-         * hash for every base.
-         *   read1 overlap: qpos >= ins - r     read2: qpos < 2r - ins */
-        int ovl = -1, olo = 0, ohi = (int)qlen;
-        if (!(b->core.flag & BAM_FPAIRED)) ovl = 0;                       /* single-end: no mate */
-        else if (b->core.mtid >= 0 && b->core.mtid != b->core.tid) ovl = 0; /* mate known elsewhere */
-        else if (b->core.mpos >= 0 && b->core.mtid == b->core.tid) {
-            int mdiff = abs((int)b->core.mpos - (int)b->core.pos);
-            if (mdiff >= (int)qlen) ovl = 0;   /* mate spans are disjoint (|mpos-pos| >= read length):
-                                               * no reference position has two covers -> count direct,
-                                               * skipping the (pos,qname) dedup hash entirely */
-            else {
-                /* mates can overlap (starts < one read length apart): dedup the
-                 * overlap window via the hash; known fragment geometry gives the
-                 * exact window (hybrid), otherwise use the exact hash path */
-                int insv = (int)b->core.isize; if (insv < 0) insv = -insv;
-                if (insv > 0 && insv < 2 * (int)qlen) {
-                    ovl = 1;
-                    if (b->core.flag & BAM_FREAD1) olo = insv - (int)qlen;
-                    else ohi = 2 * (int)qlen - insv;
+        /* read-constant -e router: evaluate ONCE per read, preserve category
+         * slot (0..CM_CAT_MAX-1), and skip the whole read when dropped (< 0). */
+        int read_slot = 0;
+        if (rc_const) {
+            const char *mrn = (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
+                                  ? hdr->target_name[b->core.mtid] : "";
+            read_slot = cm_expr_route(w->expr, b, hdr->target_name[tid], mrn, 0, s ? -1 : 1, 'N');
+            if (read_slot < 0) continue;
+        }
+
+        /* Exact solo-vs-overlap classification in reference coordinates.
+         * Fast O(1) ref_end for simple 1-op M/=/X CIGARs; falls back to
+         * bam_endpos(b) for indels/splices/clips. */
+        int64_t ref_end;
+        if (b->core.n_cigar == 1) {
+            int op0 = (int)bam_cigar_op_p(&cig[0]);
+            if (op0 == 0 || op0 == 7 || op0 == 8)
+                ref_end = b->core.pos + (int64_t)bam_cigar_oplen_p(&cig[0]);
+            else
+                ref_end = bam_endpos(b);
+        } else {
+            ref_end = bam_endpos(b);
+        }
+        int has_supp = ((b->core.flag & BAM_FSUPPLEMENTARY) != 0)
+                       || (bam_get_l_aux(b) > 0 && bam_aux_get(b, "SA") != NULL);
+        int ovl = -1;            /* 0 = all direct, 1 = [ovl_lo, ovl_hi) overlap, -1 = full posq hash */
+        int64_t ovl_lo = b->core.pos, ovl_hi = ref_end;
+        int qid = -1;
+        frag_ovl_t *fo = NULL;
+        khint_t fk = kh_end(fovl_h);
+        int mate = (b->core.flag & BAM_FREAD2) ? 1 : 0;
+        int mate_bit = 1 << mate;
+
+        if (!has_supp) {
+            if (!(b->core.flag & BAM_FPAIRED)
+                || (b->core.flag & BAM_FMUNMAP)
+                || (b->core.mtid >= 0 && b->core.mtid != b->core.tid)) {
+                ovl = 0;
+            } else if (b->core.mpos >= 0 && b->core.mtid == b->core.tid) {
+                if (b->core.pos < b->core.mpos) {
+                    if (ref_end <= b->core.mpos) {
+                        ovl = 0;
+                    } else {
+                        ovl = 1;
+                        ovl_lo = b->core.mpos;
+                        ovl_hi = ref_end;
+                    }
+                } else if (b->core.pos > b->core.mpos) {
+                    /* Coordinate-sorted BAM: any overlapping left mate has
+                     * already been visited and registered in qnids. */
+                    const char *qnbuf = bam_get_qname(b);
+                    khint_t qk = kh_get(qn2id, qnids, qnbuf);
+                    if (qk == kh_end(qnids)) {
+                        ovl = 0;
+                    } else {
+                        qid = kh_val(qnids, qk);
+                        if (fast_dna && kh_get(dupeset, dupe_qids, qid) == kh_end(dupe_qids)) {
+                            fk = kh_get(fovl, fovl_h, qid);
+                            if (fk != kh_end(fovl_h)) {
+                                fo = kh_val(fovl_h, fk);
+                                ovl = 1;
+                                ovl_lo = fo->ref_start;
+                                ovl_hi = fo->ref_start + fo->L;
+                            }
+                        }
+                    }
                 }
-                /* else ovl stays -1 -> exact hash (safe fallback) */
+                /* pos == mpos: stays ovl = -1 (exact posq hash) */
             }
         }
-        /* else (paired but mate position unknown: mpos<0/mtid<0) ovl stays -1
-         * -> every base goes through the hash = exact (never direct) */
-        /* fast-dna overlap geometry (pre-compute once per read). */
-        int L_ovl = 0;
-        int64_t ref_start_ovl = 0;
-        if (fast_dna && ovl == 1) {
-            if (b->core.flag & BAM_FREAD1) {
-                L_ovl = (int)qlen - olo;
-                ref_start_ovl = (int64_t)b->core.pos + olo;
-            } else {
-                L_ovl = ohi;
-                ref_start_ovl = (int64_t)b->core.pos;
-            }
-            if (L_ovl < 1) L_ovl = 1;
-        }
-        /* qname -> id: only needed for the (pos,qname) overlap dedup hash.
-         * In the fast-dna path a non-overlapping read (ovl==0) is counted
-         * directly into the dense array, so we skip the strdup/hash entirely. */
-        int qid = 0;
-        if (!(fast_dna && ovl == 0)) {
+
+        /* Resolve qname -> qid whenever needed (ovl != 0). */
+        if (ovl != 0 && qid < 0) {
             const char *qnbuf = bam_get_qname(b);
             khint_t qk = kh_get(qn2id, qnids, qnbuf);
             if (qk == kh_end(qnids)) {
@@ -1024,124 +1223,105 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                 qid = kh_val(qnids, qk);
             }
         }
-        /* read-constant -e filter: evaluate ONCE per read (not per base) and
-         * skip the whole read when it fails.  rw_add_base() then skips the
-         * per-base -e call for these (its decision is already known). */
-        if (w->expr && cm_expr_has_read(w->expr) && cm_expr_read_constant(w->expr)) {
-            const char *mrn = (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets)
-                                  ? hdr->target_name[b->core.mtid] : "";
-            if (!cm_expr_read(w->expr, b, hdr->target_name[tid], mrn, 0, s ? -1 : 1, 'N'))
-                continue;
+
+        /* For fast_dna with ovl == 1, acquire/validate the per-fragment overlap
+         * buffer ONCE per read (not once per CIGAR op).  Duplicate qnames or
+         * same-mate collisions promote to the exact posq hash. */
+        int use_fovl = 0;
+        if (fast_dna && ovl == 1) {
+            if (kh_get(dupeset, dupe_qids, qid) != kh_end(dupe_qids)) {
+                ovl = -1;
+            } else {
+                if (fo == NULL) {
+                    fk = kh_get(fovl, fovl_h, qid);
+                    if (fk == kh_end(fovl_h)) {
+                        int fnew;
+                        fk = kh_put(fovl, fovl_h, qid, &fnew);
+                        int L_ovl = (int)(ovl_hi - ovl_lo);
+                        fo = frag_ovl_new(L_ovl > 0 ? L_ovl : 1, ovl_lo);
+                        fo->n_read = 1;
+                        kh_val(fovl_h, fk) = fo;
+                    } else {
+                        fo = kh_val(fovl_h, fk);
+                        fo->n_read++;
+                    }
+                } else {
+                    fo->n_read++;
+                }
+                if (fo->n_read > 2 || (fo->seen & mate_bit)) {
+                    wins = frag_ovl_promote(fo, qid, h, wins, &wins_cap, &wins_n);
+                    kh_del(fovl, fovl_h, fk);
+                    frag_ovl_free(fo);
+                    fo = NULL;
+                    int r; kh_put(dupeset, dupe_qids, qid, &r);
+                    ovl = -1;
+                } else {
+                    int L_ovl = (int)(ovl_hi - ovl_lo);
+                    if (L_ovl > 0) frag_ovl_ensure(fo, L_ovl, ovl_lo);
+                    fo->seen |= mate_bit;
+                    use_fovl = 1;
+                }
+            }
         }
-        /* direct(ref_pos,qpos) = counts straight into the site (no dedup hash) */
-#define RW_DIRECT(_qpos) ((ovl == 0) || (ovl == 1 && ((int)(_qpos) < olo || (int)(_qpos) >= ohi)))
 
         {
             uint32_t qcur = 0;
             int64_t rcur = b->core.pos;
+            int mapq = (int)b->core.qual;
+            int r1f = (b->core.flag & BAM_FREAD1) ? 1 : 0;
             for (int i = 0; i < b->core.n_cigar; ++i) {
                 int op = (int)bam_cigar_op_p(&cig[i]); int len = (int)bam_cigar_oplen_p(&cig[i]);
                 switch (op) {
                 case 0: case 7: case 8: /* M, =, X -- matched bases */
                     if (fast_dna && ovl == 0) {
-                        /* fast-dna inline path: ovl==0 so every base is direct,
-                         * count straight into the dense array (O(1) index), no
-                         * rw_add_base call / no (pos,qname) dedup hash. */
+                        int64_t lo_k = (beg > rcur) ? (beg - rcur) : 0;
+                        int64_t hi_k = (end - rcur < len) ? (end - rcur) : len;
+                        if (lo_k < hi_k) {
+                            sm_ensure_arr(&sm);
+                            const uint8_t *seq_p = bam_get_seq(b);
+                            int64_t off_base = rcur - beg;
+                            site_t *arr_base = sm.arr + off_base;
+                            uint64_t *tb = sm.tbits;
+                            for (int64_t k = lo_k; k < hi_k; ++k) {
+                                uint32_t qpos = qcur + (uint32_t)k;
+                                if (qpos >= qlen) break;
+                                int base_i = nt16_index(bam_seqi(seq_p, qpos));
+                                int cat = read_slot;
+                                if (rc_perbase) {
+                                    int64_t ref_pos = rcur + k;
+                                    cat = cm_expr_route(w->expr, b, hdr->target_name[tid],
+                                        (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets) ? hdr->target_name[b->core.mtid] : "",
+                                        (int)qpos, s ? -1 : 1,
+                                        (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
+                                    if (cat < 0) continue;
+                                }
+                                int64_t idx = off_base + k;
+                                tb[idx >> 6] |= 1ULL << (idx & 63);
+                                arr_base[k].cnt[s][cat][base_i]++;
+                            }
+                        }
+                    } else if (use_fovl) {
                         for (int k = 0; k < len; ++k) {
                             int64_t ref_pos = rcur + k;
                             if (ref_pos < beg || ref_pos >= end) continue;
                             uint32_t qpos = qcur + (uint32_t)k;
                             if (qpos >= qlen) break;
+                            int in_ovl = (ref_pos >= ovl_lo && ref_pos < ovl_hi);
                             int base_i = ref_frame_base(b, qpos);
-                            int cat = 0;
-                            if (w->expr && cm_expr_has_read(w->expr) && !cm_expr_read_constant(w->expr)) {
+                            int cat = read_slot;
+                            if (rc_perbase) {
                                 cat = cm_expr_route(w->expr, b, hdr->target_name[tid],
                                     (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets) ? hdr->target_name[b->core.mtid] : "",
                                     (int)qpos, s ? -1 : 1,
                                     (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
                                 if (cat < 0) continue;
                             }
-                            site_t *st = sm_get(&sm, ref_pos);
-                            if (st) st->cnt[s][cat][base_i]++;
-                        }
-                    } else if (fast_dna && ovl == 1) {
-                        /* fast-dna overlap path: buffer per-fragment, no posq hash. */
-                        int mate = (b->core.flag & BAM_FREAD2) ? 1 : 0;  /* 0=R1, 1=R2 */
-                        int mate_bit = 1 << mate;
-                        int mapq = (int)b->core.qual;
-                        int r1f = (b->core.flag & BAM_FREAD1) ? 1 : 0;
-                        khint_t dk = kh_get(dupeset, dupe_qids, qid);
-                        if (dk != kh_end(dupe_qids)) {
-                            /* duplicate qname: route through posq so all reads
-                             * with this qname dedup against each other. */
-                            for (int k = 0; k < len; ++k) {
-                                int64_t ref_pos = rcur + k;
-                                if (ref_pos < beg || ref_pos >= end) continue;
-                                uint32_t qpos = qcur + (uint32_t)k;
-                                if (qpos >= qlen) break;
-                                wins = rw_add_base(w, cfg, hdr, tid, b, s, ref_pos, qpos,
-                                                   qid, 0, RW_DIRECT(qpos), &sm,
-                                                   h, wins, &wins_cap, &wins_n);
-                            }
-                        } else {
-                            khint_t fk = kh_get(fovl, fovl_h, qid);
-                            frag_ovl_t *fo;
-                            int fnew;
-                            if (fk == kh_end(fovl_h)) {
-                                fk = kh_put(fovl, fovl_h, qid, &fnew);
-                                fo = frag_ovl_new(L_ovl, ref_start_ovl);
-                                fo->n_read = 1;
-                                kh_val(fovl_h, fk) = fo;
+                            if (!in_ovl) {
+                                site_t *st = sm_get(&sm, ref_pos);
+                                if (st) st->cnt[s][cat][base_i]++;
                             } else {
-                                fo = kh_val(fovl_h, fk);
-                                fo->n_read++;
-                            }
-                            if (fo->n_read > 2) {
-                                /* third+ read with this qname: promote to posq. */
-                                wins = frag_ovl_promote(fo, qid, h, wins, &wins_cap, &wins_n);
-                                kh_del(fovl, fovl_h, fk);
-                                frag_ovl_free(fo);
-                                int r; kh_put(dupeset, dupe_qids, qid, &r);
-                                for (int k = 0; k < len; ++k) {
-                                    int64_t ref_pos = rcur + k;
-                                    if (ref_pos < beg || ref_pos >= end) continue;
-                                    uint32_t qpos = qcur + (uint32_t)k;
-                                    if (qpos >= qlen) break;
-                                    wins = rw_add_base(w, cfg, hdr, tid, b, s, ref_pos, qpos,
-                                                       qid, 0, RW_DIRECT(qpos), &sm,
-                                                       h, wins, &wins_cap, &wins_n);
-                                }
-                            } else {
-                                frag_ovl_ensure(fo, L_ovl, ref_start_ovl);
-                                fo->seen |= mate_bit;
-                                for (int k = 0; k < len; ++k) {
-                                    int64_t ref_pos = rcur + k;
-                                    if (ref_pos < beg || ref_pos >= end) continue;
-                                    uint32_t qpos = qcur + (uint32_t)k;
-                                    if (qpos >= qlen) break;
-                                    int in_ovl = ((int)qpos >= olo && (int)qpos < ohi);
-                                    int base_i = ref_frame_base(b, qpos);
-                                    int cat = 0;
-                                    if (w->expr && cm_expr_has_read(w->expr) && !cm_expr_read_constant(w->expr)) {
-                                        cat = cm_expr_route(w->expr, b, hdr->target_name[tid],
-                                            (b->core.mtid >= 0 && b->core.mtid < hdr->n_targets) ? hdr->target_name[b->core.mtid] : "",
-                                            (int)qpos, s ? -1 : 1,
-                                            (ref_pos >= 0 && ref_pos < w->chr_len) ? w->chr_seq[ref_pos] : 'N');
-                                        if (cat < 0) continue;
-                                    }
-                                    if (!in_ovl) {
-                                        site_t *st = sm_get(&sm, ref_pos);
-                                        if (st) st->cnt[s][cat][base_i]++;
-                                    } else {
-                                        int qual = (int)bam_get_qual(b)[qpos];
-                                        frag_ovl_store(fo, mate, ref_pos, mapq, r1f, qual, s, base_i, cat);
-                                    }
-                                }
-                                if (fo->seen == 3) {
-                                    frag_ovl_flush(fo, &sm, beg, end);
-                                    kh_del(fovl, fovl_h, fk);
-                                    frag_ovl_free(fo);
-                                }
+                                int qual = (int)bam_get_qual(b)[qpos];
+                                frag_ovl_store(fo, mate, ref_pos, mapq, r1f, qual, s, base_i, cat);
                             }
                         }
                     } else {
@@ -1150,27 +1330,44 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
                             if (ref_pos < beg || ref_pos >= end) continue;
                             uint32_t qpos = qcur + (uint32_t)k;
                             if (qpos >= qlen) break;
+                            int is_direct = (ovl == 0) || (ovl == 1 && (ref_pos < ovl_lo || ref_pos >= ovl_hi));
                             wins = rw_add_base(w, cfg, hdr, tid, b, s, ref_pos, qpos,
-                                               qid, 0, RW_DIRECT(qpos), &sm,
+                                               qid, read_slot, is_direct, &sm,
                                                h, wins, &wins_cap, &wins_n);
                         }
                     }
                     qcur += (uint32_t)len; rcur += len;
                     break;
-                case 1: case 4: qcur += (uint32_t)len; break; /* I, S consume query */
+                case 1: /* I -- insertion anchored at preceding reference base */
+                    if (rcur > b->core.pos && rcur - 1 >= beg && rcur - 1 < end) {
+                        site_t *st = sm_get(&sm, rcur - 1);
+                        if (st) st->ins[s]++;
+                    }
+                    qcur += (uint32_t)len;
+                    break;
+                case 4: qcur += (uint32_t)len; break; /* S consumes query */
                 case 2: case 3: { /* D, N -- deletion / ref-skip */
                     int is_del = (op == 2);
                     if (rcur < end && rcur + len > beg) {
                         int64_t lo2 = rcur > beg ? rcur : beg;
                         int64_t hi2 = rcur + len < end ? rcur + len : end;
-                        for (int64_t p = lo2; p < hi2; ++p)
-                            if (is_del) sm_get(&sm, p)->del[s]++; else sm_get(&sm, p)->refskip[s]++;
+                        for (int64_t p = lo2; p < hi2; ++p) {
+                            site_t *st = sm_get(&sm, p);
+                            if (st) {
+                                if (is_del) st->del[s]++; else st->refskip[s]++;
+                            }
+                        }
                     }
                     rcur += len;
                     break;
                 }
                 default: break; /* H, P consume nothing */
                 }
+            }
+            if (use_fovl && fo->seen == 3) {
+                frag_ovl_flush(fo, &sm, beg, end);
+                kh_del(fovl, fovl_h, fk);
+                frag_ovl_free(fo);
             }
         }
     }
@@ -1196,19 +1393,30 @@ static void count_interval_readwalk(worker_t *w, const cm_config *cfg, bam_hdr_t
     /* emit sites in position order */
     const int emit_plus = cfg->strand_process != CM_STRAND_REVERSE;
     const int emit_minus = cfg->strand_process != CM_STRAND_FORWARD;
-    if (sm.arr) {
-        /* fast-dna dense array: positions are contiguous, no sort needed. */
-        for (int i = 0; i < sm.arr_len; ++i) {
-            int64_t pos = sm.arr_beg + i;
-            if (pos < 0 || pos >= w->chr_len) continue;
-            char ref_ch = w->chr_seq[pos];
-            if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-            if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
-            int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
-                                                &sm.arr[i], pos, ref_ch);
-            if (smask == 0) continue;
-            emit_site(w, cfg, hdr, fp, tid, (int)pos, ref_ch, &sm.arr[i],
-                      emit_plus && (smask & 1), emit_minus && (smask & 2));
+    if (sm.use_dense) {
+        /* Dense array with 64-bit occupancy bitset: skips empty regions in
+         * O(1) and never invokes -p on uncovered positions (exact parity with
+         * pileup). */
+        if (sm.arr) {
+            for (int wi = 0; wi < sm.n_twords; ++wi) {
+                uint64_t bits = sm.tbits[wi];
+                while (bits) {
+                    int b0 = __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    int i = (wi << 6) + b0;
+                    if (i >= sm.arr_len) break;
+                    int64_t pos = sm.arr_beg + i;
+                    if (pos < 0 || pos >= w->chr_len) continue;
+                    char ref_ch = w->chr_seq[pos];
+                    if (w->inc_bed && !bed_overlap(w->inc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
+                    if (w->exc_bed && bed_overlap(w->exc_bed, hdr->target_name[tid], (int)pos, (int)pos + 1)) continue;
+                    int smask = expr_pile_apply_strands(w->expr, cfg, w, hdr->target_name[tid],
+                                                        &sm.arr[i], pos, ref_ch);
+                    if (smask == 0) continue;
+                    emit_site(w, cfg, hdr, fp, tid, (int)pos, ref_ch, &sm.arr[i],
+                              emit_plus && (smask & 1), emit_minus && (smask & 2));
+                }
+            }
         }
     } else {
         site_ord *ord = (site_ord *)malloc((size_t)(sm.n ? sm.n : 1) * sizeof(*ord));
@@ -1246,10 +1454,18 @@ typedef struct { work_t *s; int wi; } targ_t;
 
 /* current resident memory (MB) of this process, for --verbose progress */
 static long cur_rss_mb(void) {
+#ifdef __APPLE__
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return (long)(info.resident_size / (1024 * 1024));
+    return 0;
+#else
     long pages = 0, size = 0;
     FILE *f = fopen("/proc/self/statm", "r");
     if (f) { if (fscanf(f, "%ld %ld", &size, &pages) != 2) pages = 0; fclose(f); }
     return pages * ((long)sysconf(_SC_PAGESIZE) / 1024) / 1024;
+#endif
 }
 
 static void *thread_main(void *arg) {
@@ -1283,32 +1499,81 @@ static void *thread_main(void *arg) {
     return NULL;
 }
 
-/* Build genomic bins so there are roughly 4*tasks bins per genome. */
+/* Parse integer coordinate allowing optional thousands-separator commas. */
+static int parse_coord(const char *s, long *out, const char **endp) {
+    long v = 0; int digits = 0;
+    while (*s) {
+        if (isdigit((unsigned char)*s)) { v = v * 10 + (*s - '0'); digits++; s++; }
+        else if (*s == ',') { s++; }
+        else break;
+    }
+    if (endp) *endp = s;
+    if (!digits) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Build genomic bins so there are roughly 4*tasks bins per genome (or region). */
 static region_t *build_regions(bam_hdr_t *hdr, int threads, const char *region, int *n_out) {
     region_t *regs = NULL; int n = 0, cap = 0;
+    int nt_use = threads < 1 ? 1 : threads;
     if (region) {
-        char chr[256]; long st = 0, en = 0; char *s;
-        strncpy(chr, region, 255); chr[255] = 0;
-        s = strchr(chr, ':');
-        if (!s) return NULL;
-        *s = 0; sscanf(s + 1, "%ld-%ld", &st, &en);
-        /* Samtools-style 1-based inclusive region: st -> 0-based start (st-1),
-         * en stays as the 0-based exclusive end.  Matches the Python wrapper. */
-        if (st > 0) --st;
-        if (st < 0) st = 0;
+        char chr[256];
+        const char *colon = strrchr(region, ':');
+        size_t clen = colon ? (size_t)(colon - region) : strlen(region);
+        if (clen == 0 || clen >= sizeof(chr)) return NULL;
+        memcpy(chr, region, clen); chr[clen] = 0;
         int tid = bam_name2id(hdr, chr);
         if (tid < 0) return NULL;
-        regs = (region_t *)malloc(sizeof(region_t)); regs[0].tid = tid; regs[0].beg = (int)st; regs[0].end = (int)en;
-        *n_out = 1; return regs;
+        long tlen = (long)hdr->target_len[tid];
+        long st = 0, en = tlen;
+        if (colon) {
+            const char *p = colon + 1, *after = NULL;
+            if (!parse_coord(p, &st, &after)) return NULL;
+            if (*after == '\0') {
+                en = st; /* single 1-based position chr:pos */
+            } else if (*after == '-') {
+                if (after[1] == '\0') {
+                    en = tlen; /* open-ended chr:start- */
+                } else {
+                    const char *after2 = NULL;
+                    if (!parse_coord(after + 1, &en, &after2) || *after2 != '\0') return NULL;
+                }
+            } else {
+                return NULL;
+            }
+            /* Samtools-style 1-based inclusive region: st -> 0-based start (st-1),
+             * en stays as the 0-based exclusive end. */
+            if (st > 0) --st;
+            if (st < 0) st = 0;
+            if (en > tlen) en = tlen;
+            if (en < st) return NULL;
+        }
+        long span = en - st;
+        long bin_size = (nt_use > 1 && span >= 4096) ? (span / (4L * nt_use)) : span;
+        if (bin_size > 500000L) bin_size = 500000L;
+        if (bin_size < 1) bin_size = 1;
+        if (span == 0) {
+            regs = (region_t *)malloc(sizeof(region_t));
+            regs[0].tid = tid; regs[0].beg = (int)st; regs[0].end = (int)en;
+            *n_out = 1; return regs;
+        }
+        for (long b = st; b < en; b += bin_size) {
+            if (n == cap) { cap = cap ? cap * 2 : 16; regs = (region_t *)realloc(regs, (size_t)cap * sizeof(region_t)); }
+            regs[n].tid = tid; regs[n].beg = (int)b; regs[n].end = (int)(b + bin_size < en ? b + bin_size : en);
+            ++n;
+        }
+        *n_out = n; return regs;
     }
     long total = 0; int nt = hdr->n_targets;
     for (int i = 0; i < nt; ++i) total += hdr->target_len[i];
-    long bin_size = total / (4L * (threads < 1 ? 1 : threads));
+    long bin_size = total / (4L * nt_use);
+    if (bin_size > 500000L) bin_size = 500000L;
     if (bin_size < 1) bin_size = 1;
     for (int i = 0; i < nt; ++i) {
         long len = hdr->target_len[i];
         for (long b = 0; b < len; b += bin_size) {
-            if (n == cap) { cap = cap ? cap * 2 : 64; regs = (region_t *)realloc(regs, cap * sizeof(region_t)); }
+            if (n == cap) { cap = cap ? cap * 2 : 64; regs = (region_t *)realloc(regs, (size_t)cap * sizeof(region_t)); }
             regs[n].tid = i; regs[n].beg = (int)b; regs[n].end = (int)(b + bin_size < len ? b + bin_size : len);
             ++n;
         }
@@ -1372,12 +1637,25 @@ static int transcode_sam_to_bam(const char *sam, char *tmp_bam, size_t cap) {
         unlink(tmp_bam);
         return -1;
     }
-    sam_hdr_write(out, hdr);
+    if (sam_hdr_write(out, hdr) < 0) {
+        fprintf(stderr, "[countmut] error: failed writing temp BAM header '%s'\n", tmp_bam);
+        sam_close(out); bam_hdr_destroy(hdr); hts_close(in); unlink(tmp_bam);
+        return -1;
+    }
     bam1_t *b = bam_init1();
-    int nrec = 0;
-    while (sam_read1(in, hdr, b) >= 0) {
-        sam_write1(out, hdr, b);
+    int nrec = 0, rret;
+    while ((rret = sam_read1(in, hdr, b)) >= 0) {
+        if (sam_write1(out, hdr, b) < 0) {
+            fprintf(stderr, "[countmut] error: failed writing temp BAM record '%s'\n", tmp_bam);
+            sam_close(out); bam_destroy1(b); bam_hdr_destroy(hdr); hts_close(in); unlink(tmp_bam);
+            return -1;
+        }
         ++nrec;
+    }
+    if (rret < -1) {
+        fprintf(stderr, "[countmut] error: truncated or corrupt SAM input '%s'\n", sam);
+        sam_close(out); bam_destroy1(b); bam_hdr_destroy(hdr); hts_close(in); unlink(tmp_bam);
+        return -1;
     }
     sam_close(out);
     bam_destroy1(b);
@@ -1385,6 +1663,7 @@ static int transcode_sam_to_bam(const char *sam, char *tmp_bam, size_t cap) {
     hts_close(in);
     if (bam_index_build(tmp_bam, 0) != 0) {
         fprintf(stderr, "[countmut] error: cannot index temp BAM '%s'\n", tmp_bam);
+        unlink(tmp_bam);
         return -1;
     }
     fprintf(stderr, "[countmut] input is SAM: converted %d records -> %s\n", nrec, tmp_bam);
@@ -1394,6 +1673,7 @@ static int transcode_sam_to_bam(const char *sam, char *tmp_bam, size_t cap) {
 int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *out_path, const char *region) {
     FILE *fp = (out_path && strcmp(out_path, "-") != 0) ? fopen(out_path, "w") : stdout;
     if (!fp) return 1;
+    setvbuf(fp, NULL, _IOFBF, 65536);
     int is_sam = 0;
     char sam_tmp[1100] = {0};
     if (detect_input_format(bam, &is_sam) == 1) {
@@ -1431,7 +1711,13 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
     }
     int nregions = 0;
     region_t *regs = build_regions(hdr, nthreads, region, &nregions);
-    if (!regs) { bam_hdr_destroy(hdr); if (fp != stdout) fclose(fp); return 4; }
+    if (!regs) {
+        if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
+        bam_hdr_destroy(hdr);
+        if (fp != stdout) fclose(fp);
+        if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
+        return 4;
+    }
     if (nregions > 1 && nthreads > nregions) nthreads = nregions;
 
     write_header(fp, cfg);
@@ -1444,10 +1730,14 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
         if (!files[i]) {
             fprintf(stderr, "[countmut] error: cannot create temp output file\n");
             for (int j = 0; j < i; ++j) fclose(files[j]);
-            free(files); bam_hdr_destroy(hdr);
+            free(files); free(regs);
+            if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
+            bam_hdr_destroy(hdr);
             if (fp != stdout) fclose(fp);
+            if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
             return 1;
         }
+        setvbuf(files[i], NULL, _IOFBF, 65536);
     }
     worker_t *workers = (worker_t *)calloc(nthreads, sizeof(worker_t));
     for (int i = 0; i < nthreads; ++i)
@@ -1463,6 +1753,14 @@ int cm_run(const cm_config *cfg, const char *bam, const char *fa, const char *ou
             fprintf(stderr, "[countmut] error: cannot load reference FASTA '%s'\n", fa);
             goto fail_workers;
         }
+        if (cfg->bedfile && !workers[i].inc_bed) {
+            fprintf(stderr, "[countmut] error: cannot read BED file '%s'\n", cfg->bedfile);
+            goto fail_workers;
+        }
+        if (cfg->exclude && !workers[i].exc_bed) {
+            fprintf(stderr, "[countmut] error: cannot read exclude BED file '%s'\n", cfg->exclude);
+            goto fail_workers;
+        }
     }
     { /* success path continues below */ }
     goto input_ok;
@@ -1470,10 +1768,11 @@ fail_workers:
     for (int i = 0; i < nthreads; ++i) worker_free(&workers[i]);
     free(workers);
     for (int i = 0; i < nthreads; ++i) fclose(files[i]);
-    free(files);
+    free(files); free(regs);
     if (use_pool && tpool.pool) hts_tpool_destroy(tpool.pool);
     bam_hdr_destroy(hdr);
     if (fp != stdout) fclose(fp);
+    if (is_sam) { char bai[1200]; snprintf(bai, sizeof(bai), "%s.bai", sam_tmp); unlink(sam_tmp); unlink(bai); }
     return 3;
 input_ok:
     ;

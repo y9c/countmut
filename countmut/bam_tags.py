@@ -219,9 +219,10 @@ def update_read_tags(
     # Create a copy of the read
     updated_read = read.copy()
 
-    # Add Yc and Zc tags
-    updated_read.set_tag("Yc", ref_count, "i")  # Alternative reference count
-    updated_read.set_tag("Zc", mut_count, "i")  # Alternative mutation count
+    # Add Yc and Zc tags (consistent with tag_read_with_alternative_mutations:
+    # Yc = alternative mutation count, Zc = alternative reference count).
+    updated_read.set_tag("Yc", mut_count, "i")
+    updated_read.set_tag("Zc", ref_count, "i")
 
     # Adjust NS tag by subtracting alternative mutations
     if read.has_tag("NS"):
