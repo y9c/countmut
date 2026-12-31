@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="CountMut Optimization Roadmap v0.3.5 to v0.3.11">
+  <defs>
+    <style>
+      .t-title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .t-sub   { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .t-ver   { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
+      .t-time  { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .t-gain  { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0d9488; }
+      .t-body  { font: 400 10.8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .arr     { stroke: #94a3b8; stroke-width: 2; fill: none; marker-end: url(#ar); }
+    </style>
+    <marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="340" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="34" class="t-title">Performance Engineering Roadmap (v0.3.5 → v0.3.11)</text>
+  <text x="28" y="54" class="t-sub">Profile-driven iterations on 6 real LITMUS BAMs (sycamore2 cnode24, AMD EPYC 9754) — 100% SHA256 byte-identical across every release</text>
+
+  <!-- Step 1: v0.3.5 -->
+  <rect x="28" y="82" width="190" height="226" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
+  <rect x="28" y="82" width="190" height="28" rx="10" fill="#64748b"/>
+  <rect x="28" y="98" width="190" height="12" fill="#64748b"/>
+  <text x="123" y="101" text-anchor="middle" class="t-ver">v0.3.5 (Baseline)</text>
+  <text x="123" y="134" text-anchor="middle" class="t-time">24.95 s (4T)</text>
+  <text x="123" y="150" text-anchor="middle" class="t-body">pileup · 211 MiB peak</text>
+  <line x1="44" y1="162" x2="202" y2="162" stroke="#e2e8f0"/>
+  <text x="42" y="182" class="t-body">• Audited ~25 correctness</text>
+  <text x="42" y="198" class="t-body">  &amp; safety bugs (ASan/UBSan)</text>
+  <text x="42" y="216" class="t-body">• Vendored static Lua 5.4</text>
+  <text x="42" y="232" class="t-body">  &amp; full htslib (BAM/CRAM)</text>
+  <text x="42" y="250" class="t-body">• Exact read-walk / pileup</text>
+  <text x="42" y="266" class="t-body">  byte-for-byte parity</text>
+
+  <path d="M 218 195 L 242 195" class="arr"/>
+
+  <!-- Step 2: v0.3.6-0.3.8 -->
+  <rect x="246" y="82" width="190" height="226" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
+  <rect x="246" y="82" width="190" height="28" rx="10" fill="#475569"/>
+  <rect x="246" y="98" width="190" height="12" fill="#475569"/>
+  <text x="341" y="101" text-anchor="middle" class="t-ver">v0.3.6 – v0.3.8</text>
+  <text x="341" y="134" text-anchor="middle" class="t-time">18.11 s (4T)</text>
+  <text x="341" y="150" text-anchor="middle" class="t-gain">1.38× (pileup) · RNA rw bug</text>
+  <line x1="262" y1="162" x2="420" y2="162" stroke="#e2e8f0"/>
+  <text x="260" y="182" class="t-body">• L2 384 KB ring buffer</text>
+  <text x="260" y="198" class="t-body">• C bytecode VM for aux</text>
+  <text x="260" y="214" class="t-body">  tags &amp; 0..3 routers</text>
+  <text x="260" y="232" class="t-body">• Pooled frag_ovl_t</text>
+  <text x="260" y="250" class="t-body">• Real RNA profile exposed</text>
+  <text x="260" y="266" class="t-body">  N-intron &amp; pos==mpos bug</text>
+
+  <path d="M 436 195 L 460 195" class="arr"/>
+
+  <!-- Step 3: v0.3.9 -->
+  <rect x="464" y="82" width="194" height="226" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+  <rect x="464" y="82" width="194" height="28" rx="10" fill="#0d9488"/>
+  <rect x="464" y="98" width="194" height="12" fill="#0d9488"/>
+  <text x="561" y="101" text-anchor="middle" class="t-ver">v0.3.9 (RNA Fix)</text>
+  <text x="561" y="134" text-anchor="middle" class="t-time">8.10 s (4T)</text>
+  <text x="561" y="150" text-anchor="middle" class="t-gain">3.08× vs v0.3.5 · 60 MiB</text>
+  <line x1="480" y1="162" x2="642" y2="162" stroke="#ccfbf1"/>
+  <text x="478" y="182" class="t-body">• O(1) N-intron delta map</text>
+  <text x="478" y="198" class="t-body">  (kills 10.9B ovf scans)</text>
+  <text x="478" y="216" class="t-body">• Unified dense/sparse fovl</text>
+  <text x="478" y="232" class="t-body">  + 4 B rw_w + pos==mpos</text>
+  <text x="478" y="250" class="t-body">• Bytecode fast_out (-o)</text>
+  <text x="478" y="266" class="t-body">• Shared read-only ref_cache</text>
+  <text x="478" y="284" class="t-body">• Skip empty/missing contigs</text>
+
+  <path d="M 658 195 L 682 195" class="arr"/>
+
+  <!-- Step 4: v0.3.10 -->
+  <rect x="686" y="82" width="194" height="226" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+  <rect x="686" y="82" width="194" height="28" rx="10" fill="#059669"/>
+  <rect x="686" y="98" width="194" height="12" fill="#059669"/>
+  <text x="783" y="101" text-anchor="middle" class="t-ver">v0.3.10 (Native -e)</text>
+  <text x="783" y="134" text-anchor="middle" class="t-time">3.33 s (4T)</text>
+  <text x="783" y="150" text-anchor="middle" class="t-gain">7.49× vs v0.3.5 · &lt;0.8s/BAM</text>
+  <line x1="702" y1="162" x2="864" y2="162" stroke="#a7f3d0"/>
+  <text x="700" y="182" class="t-body">• Native fast_span_plan_t</text>
+  <text x="700" y="198" class="t-body">  (50–80× faster -e scan)</text>
+  <text x="700" y="216" class="t-body">• Early --target-base gate</text>
+  <text x="700" y="232" class="t-body">• Lazy motif + memcpy</text>
+  <text x="700" y="250" class="t-body">• O(1) FO_STRAND_CAT</text>
+  <text x="700" y="266" class="t-body">• Zero-rich os.execv CLI</text>
+  <text x="700" y="284" class="t-body">  (~25 ms startup)</text>
+
+  <path d="M 880 195 L 904 195" class="arr"/>
+
+  <!-- Step 5: v0.3.11 -->
+  <rect x="908" y="82" width="184" height="226" rx="10" fill="#ecfdf5" stroke="#047857" stroke-width="2"/>
+  <rect x="908" y="82" width="184" height="28" rx="10" fill="#047857"/>
+  <rect x="908" y="98" width="184" height="12" fill="#047857"/>
+  <text x="1000" y="101" text-anchor="middle" class="t-ver">v0.3.11 (Scaling)</text>
+  <text x="1000" y="134" text-anchor="middle" class="t-time">2.54 s (16T)</text>
+  <text x="1000" y="150" text-anchor="middle" class="t-gain">4.46s @1T · 2–4× less 16T RSS</text>
+  <line x1="924" y1="162" x2="1076" y2="162" stroke="#a7f3d0"/>
+  <text x="922" y="182" class="t-body">• Shared BAI / FAI / BED</text>
+  <text x="922" y="198" class="t-body">• Parallel worker_init()</text>
+  <text x="922" y="216" class="t-body">• CRAM-only hts_tpool</text>
+  <text x="922" y="232" class="t-body">• Streaming open_memstream</text>
+  <text x="922" y="248" class="t-body">  merge (0 tmpfile I/O)</text>
+  <text x="922" y="266" class="t-body">• Adaptive bin granularity</text>
+  <text x="922" y="284" class="t-body">• auto → read-walk default</text>
+</svg>

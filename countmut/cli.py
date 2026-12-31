@@ -104,7 +104,7 @@ console = Console()
     "samfile",
     type=click.Path(exists=True, path_type=str),
     required=True,
-    help="Input BAM file (coordinate-sorted; index auto-created)",
+    help="Input BAM/CRAM/SAM file (coordinate-sorted; index auto-created)",
 )
 @click.option(
     "-r",
@@ -125,7 +125,7 @@ console = Console()
     type=click.Choice(["auto", "read-walk", "pileup"], case_sensitive=False),
     default="auto",
     show_default=True,
-    help="BAM-walk strategy (auto picks per mode)",
+    help="BAM-walk strategy (auto uses read-walk; both engines are byte-identical)",
 )
 @click.option(
     "--region", type=str, default=None, help="Region, e.g. 'chr1:1000000-2000000'"

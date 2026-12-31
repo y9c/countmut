@@ -1,4 +1,11 @@
-# Legacy vs unified countmut comparison
+# Legacy vs unified countmut comparison (Archived v0.2.0 Note)
+
+> **Historical note:** This document records the initial `v0.2.0` migration from
+> the legacy pure-Python `countmut/core.py` to the unified C core. CLI flags
+> such as `--mode conversion` / `--ref-base` / `--mut-base` were removed in
+> `v0.3.0` (replaced by `-e` / `-p` / `--output-format` / `--target-base`), and
+> minus-strand `{motif}` cells are reverse-complemented since `v0.2.2`. See
+> [`README.md`](../README.md) for current usage and `v0.3.11` benchmarks.
 
 Dated: 2026-08-30.  Compares the original pure-Python `count_mutations`
 (`countmut/core.py`) with the new unified tool (C core + engines) on a synthetic

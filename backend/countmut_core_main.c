@@ -67,9 +67,12 @@ static void usage(void) {
         "  --fa FILE             reference FASTA (required)\n"
         "  --out FILE            output (or '-'/omit for stdout)\n"
         "  --region S            chr:start-end region (default: whole file)\n"
-        "  --output-expr STR      -o output-row template: text + {expr} cells\n"
-        "  --fmt-header STR       header line for a custom -o template\n"
-        "  --engine E            read-walk | pileup | auto (default auto)\n"
+        "  --bedfile FILE        include-regions BED file (-b)\n"
+        "  --exclude FILE        exclude-regions BED file (-x)\n"
+        "  --output-expr STR     -o output-row template: text + {expr} cells\n"
+        "  --fmt-header STR      header line for a custom -o template\n"
+        "  --target-base BASE    emit only the strand carrying ref BASE (A/C/G/T)\n"
+        "  --engine E            read-walk | pileup | auto (default auto -> read-walk)\n"
         "  --vcf                 allele output: emit VCF\n"
         "  --motif-pad N         {motif} reference window: 2*N+1 bases (0 = the base only)\n"
         "  --count-indels        count insertions/deletions\n"
@@ -116,7 +119,6 @@ int main(int argc, char **argv) {
         {"fa", required_argument, 0, 'f'},
         {"out", required_argument, 0, 'o'},
         {"region", required_argument, 0, 'r'},
-        {"mode", required_argument, 0, 'm'},
         {"engine", required_argument, 0, 'e'},
         {"vcf", no_argument, 0, 'v'},
         {"count-indels", no_argument, 0, 1012},
@@ -143,7 +145,7 @@ int main(int argc, char **argv) {
         {0, 0, 0, 0},
     };
     int c;
-    while ((c = getopt_long(argc, argv, "b:f:o:r:e:q:s:t:h", long_opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "b:f:o:r:e:s:t:x:h", long_opts, NULL)) != -1) {
         switch (c) {
         case 2000: bam = optarg; break;
         case 2002: cfg.read_expr = optarg; break;
@@ -183,8 +185,9 @@ int main(int argc, char **argv) {
     /* Output format: --vcf -> allele (VCF) output; otherwise composition.
      * There is no `--mode`; everything else is a --output-format template. */
     cfg.out = cfg.vcf ? CM_OUT_ALLELE : CM_OUT_COMPOSITION;
-    /* Engine: pileup for the per-position counting (assume no `--engine` given
-     * or auto); both engines emit identical rows. */
-    if (cfg.engine == CM_ENGINE_AUTO) cfg.engine = CM_ENGINE_PILEUP;
+    /* Engine: read-walk is the default for auto (faster with lower/equal RSS
+     * across DNA, RNA, spliced, and simulated BAMs); both engines emit
+     * byte-identical rows. */
+    if (cfg.engine == CM_ENGINE_AUTO) cfg.engine = CM_ENGINE_READWALK;
     return cm_run(&cfg, bam, fa, out, region);
 }

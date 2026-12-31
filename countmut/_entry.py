@@ -24,14 +24,18 @@ _VALUE_OPTS = {
     "-t": "threads",
     "--threads": "threads",
     "--region": "region",
+    "-b": "bedfile",
     "--bedfile": "bedfile",
+    "-x": "exclude",
     "--exclude": "exclude",
     "--strand": "strand",
     "-d": "max_depth",
     "--max-depth": "max_depth",
     "-e": "read_expr",
+    "--expression": "read_expr",
     "--read-expr": "read_expr",
     "-p": "pile_expr",
+    "--pile-expression": "pile_expr",
     "--pile-expr": "pile_expr",
     "--output-format": "output_format",
     "--fmt-header": "fmt_header",
@@ -42,7 +46,6 @@ _FLAG_OPTS = {
     "--count-indels": "count_indels",
     "--strandless": "strandless",
     "--vcf": "vcf",
-    "-v": "verbose",
     "--verbose": "verbose",
     "--force": "force",
 }
@@ -82,7 +85,7 @@ def _ensure_indices(samfile: str, reference: str) -> None:
 
 
 def _try_fast_exec(argv: list[str]) -> bool:
-    if not argv or any(a in ("-h", "--help", "--version") for a in argv):
+    if not argv or any(a in ("-h", "--help", "-v", "--version") for a in argv):
         return False
     opts: dict[str, object] = {}
     i = 0
@@ -118,7 +121,7 @@ def _try_fast_exec(argv: list[str]) -> bool:
     if binary is None:
         return False
 
-    engine = str(opts.get("engine", "read-walk"))
+    engine = str(opts.get("engine", "auto")).lower()
     if engine not in ("read-walk", "pileup", "auto"):
         return False
     strand = str(opts.get("strand", "both")).lower()

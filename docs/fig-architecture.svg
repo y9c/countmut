@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="CountMut v0.3.11 End-to-End Architecture">
+  <defs>
+    <style>
+      .t-title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .t-sub   { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+      .t-box   { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+      .t-body  { font: 400 11.2px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #334155; }
+      .t-mono  { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f766e; }
+      .t-tag   { font: 700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ffffff; }
+      .arrow   { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#ah); }
+      .arrow-t { stroke: #0d9488; stroke-width: 2.2; fill: none; marker-end: url(#aht); }
+    </style>
+    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="aht" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/>
+    </marker>
+  </defs>
+
+  <!-- Clean white background card -->
+  <rect x="0" y="0" width="1120" height="420" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="t-title">CountMut v0.3.11 — End-to-End Execution Pipeline</text>
+  <text x="28" y="54" class="t-sub">Zero-overhead execv CLI · Shared read-only indices &amp; FASTA cache · Parallel workers · Streaming in-order memory merge</text>
+
+  <!-- Stage 1: CLI Entrypoint -->
+  <rect x="28" y="82" width="168" height="170" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="28" y="82" width="168" height="26" rx="10" fill="#334155"/>
+  <rect x="28" y="96" width="168" height="12" fill="#334155"/>
+  <text x="112" y="99" text-anchor="middle" class="t-tag">1. ZERO-RICH CLI</text>
+  <text x="42" y="128" class="t-box">countmut._entry</text>
+  <text x="42" y="148" class="t-body">• Stdlib-only flag parser</text>
+  <text x="42" y="166" class="t-body">• ~25 ms startup (20× faster)</text>
+  <text x="42" y="184" class="t-body">• Direct os.execv() into C</text>
+  <text x="42" y="202" class="t-body">• 0 MiB Python RSS left</text>
+  <text x="42" y="224" class="t-mono">--help / -v → rich_click</text>
+  <text x="42" y="240" class="t-body">BAM / CRAM / SAM auto</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M 196 167 L 228 167" class="arrow"/>
+
+  <!-- Stage 2: Shared Read-Only Setup -->
+  <rect x="232" y="82" width="205" height="170" rx="10" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+  <rect x="232" y="82" width="205" height="26" rx="10" fill="#0d9488"/>
+  <rect x="232" y="96" width="205" height="12" fill="#0d9488"/>
+  <text x="334" y="99" text-anchor="middle" class="t-tag">2. SHARED READ-ONLY STATE</text>
+  <text x="246" y="128" class="t-box">Loaded ONCE on Main Thread</text>
+  <text x="246" y="148" class="t-body">• shared_idx (BAI/CRAI)</text>
+  <text x="246" y="166" class="t-body">• shared_fai + ref_cache_t</text>
+  <text x="246" y="184" class="t-body">  (1× uppercase contig RAM)</text>
+  <text x="246" y="202" class="t-body">• inc_bed / exc_bed (BED)</text>
+  <text x="246" y="222" class="t-mono">build_regions() skips empty</text>
+  <text x="246" y="238" class="t-body">&amp; missing contigs (adaptive bins)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M 437 167 L 469 167" class="arrow-t"/>
+
+  <!-- Stage 3: Parallel Worker Pool -->
+  <rect x="473" y="72" width="374" height="226" rx="10" fill="#f8fafc" stroke="#0d9488" stroke-width="1.8"/>
+  <rect x="473" y="72" width="374" height="26" rx="10" fill="#0f766e"/>
+  <rect x="473" y="86" width="374" height="12" fill="#0f766e"/>
+  <text x="660" y="89" text-anchor="middle" class="t-tag">3. PARALLEL WORKER POOL (1..N THREADS · WORK-STEALING QUEUE)</text>
+
+  <!-- Parallel init note -->
+  <text x="488" y="116" class="t-body">Each worker runs <tspan class="t-mono">worker_init()</tspan> in parallel (private BAM handle + expression VM)</text>
+
+  <!-- Read-walk card -->
+  <rect x="488" y="128" width="170" height="154" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.3"/>
+  <text x="500" y="147" class="t-box" fill="#065f46">read-walk (default)</text>
+  <text x="500" y="165" class="t-body">• 384 KB L2 ring + tbits</text>
+  <text x="500" y="182" class="t-body">• O(1) N-intron delta map</text>
+  <text x="500" y="199" class="t-body">• Unified dense/sparse fovl</text>
+  <text x="500" y="216" class="t-body">  (pos&lt;mpos &amp; pos==mpos)</text>
+  <text x="500" y="233" class="t-body">• Native fast_span_plan_t</text>
+  <text x="500" y="250" class="t-body">  (~2 cycles/base -e)</text>
+  <text x="500" y="270" class="t-mono">2–5× faster · ≤76 MiB</text>
+
+  <!-- Pileup card -->
+  <rect x="668" y="128" width="166" height="154" rx="8" fill="#eff6ff" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="680" y="147" class="t-box" fill="#0369a1">pileup (exact parity)</text>
+  <text x="680" y="165" class="t-body">• htslib bam_mplp_auto</text>
+  <text x="680" y="182" class="t-body">• Early --target-base gate</text>
+  <text x="680" y="199" class="t-body">  (skips 50% columns)</text>
+  <text x="680" y="216" class="t-body">• Read-const -e memo</text>
+  <text x="680" y="233" class="t-body">• Lazy motif + memcpy</text>
+  <text x="680" y="250" class="t-body">• Optional --max-depth</text>
+  <text x="680" y="270" class="t-mono">100% SHA256 identical</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <path d="M 847 167 L 879 167" class="arrow-t"/>
+
+  <!-- Stage 4: Streaming Output -->
+  <rect x="883" y="82" width="210" height="170" rx="10" fill="#fffbeb" stroke="#fbbf24" stroke-width="1.5"/>
+  <rect x="883" y="82" width="210" height="26" rx="10" fill="#d97706"/>
+  <rect x="883" y="96" width="210" height="12" fill="#d97706"/>
+  <text x="988" y="99" text-anchor="middle" class="t-tag">4. STREAMING MERGE &amp; OUTPUT</text>
+  <text x="897" y="128" class="t-box">Zero-Lua &amp; Zero-tmpfile</text>
+  <text x="897" y="148" class="t-body">• FO_STRAND_CAT O(1) cells</text>
+  <text x="897" y="166" class="t-body">• Per-region open_memstream</text>
+  <text x="897" y="184" class="t-body">• Non-blocking trylock drain</text>
+  <text x="897" y="202" class="t-body">  in global coordinate order</text>
+  <text x="897" y="222" class="t-mono">TSV · Custom -o · Allele VCF</text>
+  <text x="897" y="238" class="t-body">(1T writes directly to out_fp)</text>
+
+  <!-- Bottom strip: Shared 3-tier expression & output guarantees -->
+  <rect x="28" y="318" width="1065" height="78" rx="10" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="46" y="340" class="t-box">3-Tier Expression &amp; Template Engine (Zero User Tuning — Automatic Compilation &amp; Seamless Fallback)</text>
+
+  <rect x="46" y="352" width="320" height="32" rx="6" fill="#0d9488"/>
+  <text x="206" y="372" text-anchor="middle" class="t-tag">Tier 1: Native fast_span_plan_t / FO_STRAND_CAT (~2 cyc/bp)</text>
+
+  <path d="M 366 368 L 392 368" class="arrow"/>
+  <rect x="396" y="352" width="320" height="32" rx="6" fill="#0284c7"/>
+  <text x="556" y="372" text-anchor="middle" class="t-tag">Tier 2: C Stack Bytecode VM (tags, bitwise, 0..3 routers)</text>
+
+  <path d="M 716 368 L 742 368" class="arrow"/>
+  <rect x="746" y="352" width="328" height="32" rx="6" fill="#475569"/>
+  <text x="910" y="372" text-anchor="middle" class="t-tag">Tier 3: Vendored Static Lua 5.4 (regex, arbitrary Lua)</text>
+</svg>
